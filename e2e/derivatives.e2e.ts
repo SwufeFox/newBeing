@@ -377,7 +377,7 @@ test("derivatives navigation, venue coverage labels and narrow layout", async ({
    advertises them. A guard placed above the navigation branch re-breaks this. */
 test("workspace digits leave Derivatives even while Replay pauses it", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: /Derivatives market mode/ }).first().click();
+  await page.getByRole("link", { name: /Derivatives workspace/ }).first().click();
   await page.waitForURL("**/derivatives", { timeout: 120_000 });
   /* The page polls the shared workspace boundary, so answering that one read is
      enough to put it in the paused state the banner describes. */

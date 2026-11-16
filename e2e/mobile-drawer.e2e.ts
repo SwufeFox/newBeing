@@ -38,7 +38,7 @@ test("mobile drawer exposes the research rail in Research", async ({ page }) => 
   await page.goto("/");
 
   // Below 760px the topbar nav is hidden; navigation lives in the bottom bar.
-  await page.locator(".mobile-mode-nav").getByRole("button", { name: "Research" }).click();
+  await page.locator(".mobile-mode-nav").getByRole("link", { name: "Research" }).click();
   const toggle = page.getByRole("button", { name: "Open watchlist drawer" });
   await expect(toggle).toBeVisible();
   await expect(page.locator(".primary-rail")).toBeHidden();

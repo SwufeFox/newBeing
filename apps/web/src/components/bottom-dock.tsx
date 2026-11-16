@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AreaSeries, ColorType, createChart, type UTCTimestamp } from "lightweight-charts";
 import { AlertCircle, ArrowDownRight, ArrowUpRight, Boxes, Clock3, FileDown, FileText, FlaskConical, ListChecks, RotateCcw, ScanSearch, Wallet, Filter } from "lucide-react";
 import { EXCHANGE_TIMEFRAMES, STRATEGIES, type BacktestResult, type ExchangeId, type PaperOrder, type PaperPortfolio, type ReplayOrderInput, type ReplaySession, type SpotAccount } from "@newbeing/core";
@@ -82,6 +82,7 @@ interface DockCopy {
   clientOrderId: string;
   copyOrderId: string;
   copied: string;
+  copyFailed: string;
   orderSide: Record<PaperOrder["side"], string>;
   orderTypes: Record<ReplayOrderInput["type"], string>;
   orderStatus: Record<PaperOrder["status"], string>;
@@ -264,6 +265,7 @@ const DOCK_COPY: CopyTable<DockCopy> = {
     clientOrderId: "CLIENT ORDER ID",
     copyOrderId: "Click to copy order ID",
     copied: "COPIED",
+    copyFailed: "Copy failed. Select the order ID to copy it manually.",
     orderSide: { buy: "BUY", sell: "SELL" },
     orderTypes: { market: "Market", limit: "Limit", stop: "Stop" },
     orderStatus: { created: "created", submitted: "submitted", filled: "filled", rejected: "rejected", cancelled: "cancelled", unknown: "unknown" },
@@ -442,6 +444,7 @@ const DOCK_COPY: CopyTable<DockCopy> = {
     clientOrderId: "客户端单号",
     copyOrderId: "点击复制委托号",
     copied: "已复制",
+    copyFailed: "复制失败，请手动选择委托号复制。",
     orderSide: { buy: "买入", sell: "卖出" },
     orderTypes: { market: "市价", limit: "限价", stop: "止损" },
     orderStatus: { created: "已创建", submitted: "已提交", filled: "已成交", rejected: "已拒绝", cancelled: "已取消", unknown: "未知" },
@@ -973,10 +976,25 @@ function ReplayPositions({ session, portfolio }: { session: ReplaySession | null
 function OrdersTable({ orders }: { orders: Array<PaperOrder & { error?: string; rejectionReason?: string; type?: ReplayOrderInput["type"]; price?: number }> }): React.JSX.Element {
   const copy = useCopy(DOCK_COPY);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const copyId = (id: string): void => {
-    void navigator.clipboard.writeText(id);
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(null), 1500);
+  const [copyErrorId, setCopyErrorId] = useState<string | null>(null);
+  const copyBusy = useRef(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimer.current !== null) window.clearTimeout(copyTimer.current); }, []);
+  const copyId = async (id: string): Promise<void> => {
+    if (copyBusy.current) return;
+    copyBusy.current = true;
+    setCopiedId(null);
+    setCopyErrorId(null);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    try {
+      await navigator.clipboard.writeText(id);
+      setCopiedId(id);
+      copyTimer.current = window.setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      setCopyErrorId(id);
+    } finally {
+      copyBusy.current = false;
+    }
   };
 
   if (orders.length === 0) return <div className="empty-state p-6 text-center text-xs text-[var(--ak-text-secondary)]"><ListChecks size={18} className="mx-auto mb-2 text-[var(--ak-signal-info)]" /><strong>{copy.noOrders}</strong><span>{copy.ordersHint}</span></div>;
@@ -1031,15 +1049,16 @@ function OrdersTable({ orders }: { orders: Array<PaperOrder & { error?: string; 
                 <td className="p-2 mono text-[10px] text-[var(--ak-text-secondary)]">
                   <button
                     type="button"
-                    onClick={() => copyId(order.clientOrderId)}
+                    onClick={() => void copyId(order.clientOrderId)}
                     className="hover:text-[var(--ak-text-primary)] hover:underline inline-flex items-center gap-1 cursor-pointer font-mono text-left"
                     title={copy.copyOrderId}
                   >
                     <span>{order.clientOrderId}</span>
                     {copiedId === order.clientOrderId && (
-                      <span className="text-[10px] text-[var(--ak-signal-success)] font-bold">{copy.copied}</span>
+                      <span role="status" className="text-[10px] text-[var(--ak-signal-success)] font-bold">{copy.copied}</span>
                     )}
                   </button>
+                  {copyErrorId === order.clientOrderId && <p role="alert" className="mt-1 text-[var(--ak-signal-action)]">{copy.copyFailed}</p>}
                 </td>
               </tr>
             );
@@ -1651,6 +1670,8 @@ export const BottomDock = memo(function BottomDock({
   const showHistoryPanel = workspace === "research" && activeTab === "history";
   const showSweepPanel = workspace === "research" && activeTab === "sweep" && !replayMode;
   const showEvaluationPanel = workspace === "research" && activeTab === "evaluate" && !replayMode;
+  if (showBacktestPanel && !backtestPanelVisited) setBacktestPanelVisited(true);
+  if (showHistoryPanel && !historyPanelVisited) setHistoryPanelVisited(true);
   /* Latch after first visit: the panels keep their typed inputs and saved list
      state instead of refetching every time the user flips tabs. */
   if (showSweepPanel && !sweepPanelVisited) setSweepPanelVisited(true);
@@ -1670,6 +1691,13 @@ export const BottomDock = memo(function BottomDock({
       lab.querySelector<HTMLElement>("select, input, button")?.focus({ preventScroll: true });
     }, 0);
   }, [setInspectorTab]);
+
+  const contentRef = useRef<HTMLDivElement>(null);
+  const scrollPositions = useRef(new Map<string, number>());
+  const scrollKey = `${workspace}:${activeTab}`;
+  useLayoutEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = scrollPositions.current.get(scrollKey) ?? 0;
+  }, [scrollKey]);
 
 
   const [paper, setPaper] = useState<PaperPayload | null>(null);
@@ -1794,7 +1822,7 @@ export const BottomDock = memo(function BottomDock({
         {workspace === "terminal" && <span className="text-[10px] font-mono text-[var(--ak-text-secondary)]">{paperAccountMode === "shared-spot" ? copy.sharedWallet : copy.legacyWallet}</span>}
       </div>
 
-      <div className="dock-content flex-1 overflow-auto min-h-0">
+      <div ref={contentRef} onScroll={(event) => scrollPositions.current.set(scrollKey, event.currentTarget.scrollTop)} className="dock-content flex-1 overflow-auto min-h-0">
         {activeTab === "positions" && (workspace === "terminal" || workspace === "replay") && (
           replayMode ? <ReplayPositions session={replaySession} portfolio={replayPortfolio} /> : paperAccountMode === "shared-spot" ? <SharedSpotLedger key={`${exchange}|${symbol}`} exchange={exchange} symbol={symbol} orders={false} /> : <PaperPositions key={`${exchange}|${symbol}`} symbol={symbol} exchange={exchange} markPrice={markPrice} quoteStale={quoteStale} />
         )}
@@ -1826,7 +1854,7 @@ export const BottomDock = memo(function BottomDock({
         {activeTab === "sweep" && workspace === "research" && replayMode && (
           <div className="empty-state p-6 text-center text-xs text-[var(--ak-text-secondary)]"><AlertCircle size={18} className="mx-auto mb-2 text-[var(--c-fg-4)]" /><strong>{copy.replaySweepsHidden}</strong><span>{copy.replaySweepsHiddenHint}</span></div>
         )}
-        {workspace === "research" && !replayMode && (sweepPanelVisited || showSweepPanel) && (
+        {!replayMode && (sweepPanelVisited || showSweepPanel) && (
           <div hidden={!showSweepPanel}>
             <SweepPanel symbol={symbol} timeframe={timeframe} exchange={exchange} strategyId={STRATEGIES.find((s) => s.id === selectedStrategyId)?.id ?? selectedStrategyId} parameters={strategyParameters} config={config} />
           </div>
@@ -1834,7 +1862,7 @@ export const BottomDock = memo(function BottomDock({
         {activeTab === "evaluate" && workspace === "research" && replayMode && (
           <div className="empty-state p-6 text-center text-xs text-[var(--ak-text-secondary)]"><AlertCircle size={18} className="mx-auto mb-2 text-[var(--c-fg-4)]" /><strong>{copy.replayEvaluationsHidden}</strong><span>{copy.replayEvaluationsHiddenHint}</span></div>
         )}
-        {workspace === "research" && !replayMode && (evaluationPanelVisited || showEvaluationPanel) && (
+        {!replayMode && (evaluationPanelVisited || showEvaluationPanel) && (
           <div hidden={!showEvaluationPanel}>
             <EvaluationPanel symbol={symbol} timeframe={timeframe} exchange={exchange} />
           </div>

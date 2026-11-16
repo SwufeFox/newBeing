@@ -6,7 +6,7 @@
 
 - Node.js 22.12+ (tested with Node 24)
 - pnpm 12+
-- Network access to Binance public REST and WebSocket endpoints for live public data
+- Network access to the selected venue's public market-data endpoints (Binance, Coinbase, Kraken, OKX or Deribit)
 
 ## Run locally
 
@@ -18,6 +18,8 @@ pnpm dev
 Open <http://localhost:3000>. No API key or third-party SaaS account is required. If pnpm is not installed, enable it with `corepack enable pnpm` or use `npx pnpm@12 install` / `npx pnpm@12 dev`.
 
 The local SQLite database and saved experiments live under `.newbeing/` (ignored by Git). `NEWBEING_DATA_DIR` can move that state elsewhere. Public exchange requests are made server-side through CCXT; the browser subscribes only to Binance's public kline stream. This workspace is not a hosted service.
+
+Interface fonts, including Noto Sans SC, are bundled locally, so development and production builds do not download fonts from Google. Chinese glyphs load as Unicode subsets; the redistributed font license is in `apps/web/public/fonts/noto-sans-sc/OFL.txt`.
 
 Research refreshes the Experiments list after each completed backtest. The Results panel explicitly compares saved result inputs with current workspace settings and provides a safe restore action when compatible. Position allocation controls the share of available cash used per entry and displays a high-allocation warning at 90% or above. When a Results filter hides all trades, the view offers one “Show all trades” recovery action; backtests that generate no trades are labeled separately. Experiment history explains when more runs are needed and shows the comparison requirements once enough runs are selected. Backtest progress is announced while the simulation runs; invalid SMA periods are announced and linked to both fields. Preset save, load, delete, and reset confirmations are announced. Sweeps can reuse the loaded backtest snapshot or fresh candles; walk-forward sweeps select on training total return or Sharpe with an optional training drawdown cap; full-sample sweeps are labeled in-sample, and saved sweeps can be opened and deterministically rerun from their immutable snapshot.
 
@@ -33,12 +35,13 @@ The local execution policy, funding coverage, expiry handling and research bound
 
 - **Markets:** Search prioritizes the venue’s default quote while keeping matching pairs in other quote currencies. Enter a base symbol to use the selected venue’s default quote, or enter an explicit `BASE/QUOTE` pair. In the legacy pair wallet, **Close 100%** sells the full current position; the `B` and `S` shortcuts follow the corresponding ticket buttons’ availability.
 - **Paper:** Legacy wallets are scoped to a venue and pair; shared spot wallets are scoped to a venue and quote currency across pairs. A position cannot be closed while its account has any unresolved Paper order, including one older than the recent history window; resolve it in **Recovery**.
+- **Accounts:** the **Accounts** button in either workstation opens a local Paper overview without leaving the current chart or draft. It lists existing per-pair, shared spot and derivatives wallets with native asset balances, positions and unresolved orders. Unknown funds stay unknown; no FX conversion or combined market value is invented. **Market connections** explains which public feeds are supported. Private exchange accounts and real balances are not connected. Reading this overview never opens or funds a wallet.
 - **Chart:** OHLCV values, indicator controls and connection status reflow as the chart narrows. Indicator buttons expose their on/off state to assistive technology, and a failed or empty candle response is stated on the canvas itself rather than in the legend strip.
 - **Degraded data:** a venue that stops answering turns amber, not red, everywhere it shows: the plate, the watchlist banner, the order book block and the chart. Red stays reserved for orders and losses. Stale prices keep full contrast — a reader deciding on the last quote should not have to squint at it.
 - **Derivatives:** Paper actions stay paused until a filtered instrument is selected and a fresh quote is available. Use **Load older** to browse the account's complete fill history.
 - **Replay:** Use the single speed selector or press Space to play/pause, Right Arrow or N to step, and comma/period or `<`/`>` to change speed. Controls display exact revealed bars on the chart without phantom progress timelines, and reflow on narrow screens.
 - **History:** A row in the research rail loads that saved run into the chart and the Results panel. The list is suppressed while a frozen Replay owns the workspace, because saved results can encode future bars.
-- **Links:** every view has its own URL — `/w/markets`, `/w/research`, `/w/replay`, with `/derivatives` as its own page — and every saved run has one too (`/runs/<resultId>`), which opens Research with that result loaded. The top-bar tabs write real history entries, so back and forward move between views and any view can be bookmarked or pasted into a new window. Switching views keeps the shell mounted; the chart and the docks are not rebuilt.
+- **Links and continuity:** `/w/markets`, `/w/research`, `/w/replay` and `/derivatives` share the same navigation; saved results use `/runs/<resultId>`. Links support back/forward, bookmarks and opening another browser tab. Each main workspace remembers its inspector and dock selection. Markets and Research keep a stable chart column, retain visited research forms and restore each panel's scroll position when returning. Selecting the current workspace preserves the current panel and draft.
 - **Layout:** Panel widths and the bottom dock height are reset from **Workstation settings**, together with the language and colour preferences. Research dock tabs wrap on narrow layouts so their labels remain readable.
 - **AI Context Deck:** The inspector's AI tab provides research prompts, factor syntax validation and a browser-generated context JSON. The briefing and its copied text show the market quote's reported UTC timestamp, or indicate when it is unavailable; a failed refresh marks the retained quote as stale. The selected backtest's sample range and segment nature accompany its metrics. Evaluation and walk-forward evidence is linked by result ID within the 20 most recent reports of each type; `unknown` can also mean an older or unavailable report. Holdouts are historical partitions, and retuning after inspecting them invalidates an untouched test. Risk prompts use the selected backtest's market, assumptions and metrics together, or current workspace settings when no backtest is selected; they constrain Kelly position sizing and stop-loss levels against missing empirical inputs. Backtest results and live quotes are hidden from the panel and copied context during Replay. The optional stdio MCP server reads its own SQLite workspace context.
 
@@ -82,7 +85,7 @@ GitHub Actions runs tests, typecheck, lint, production build, deterministic Play
 ```text
 apps/web/                 Next.js App Router UI and HTTP boundary
 packages/core/            typed strategies, deterministic backtest, paper primitives
-packages/market-data/     CCXT Binance Spot adapter and normalized market types
+packages/market-data/     public spot/derivatives adapters and normalization
 packages/storage/          Drizzle + SQLite repositories
 packages/application/      shared backtest and paper execution services
 packages/mcp/              official MCP TypeScript SDK stdio server

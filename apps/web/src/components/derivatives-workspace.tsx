@@ -11,6 +11,8 @@ import { CandlestickSeries, ColorType, createChart, type IChartApi, type ISeries
 import type { DerivativeInstrument, DerivativeKind, DerivativeQuote } from "@newbeing/market-data/derivatives";
 import type { DerivativesAccount, DerivativesOrderRequest, DerivativesPosition } from "@newbeing/application/derivatives-types";
 import { Button } from "@/components/ui/button";
+import { WorkspaceNavigation } from "@/components/workspace-navigation";
+import { AccountAccess } from "@/components/account-access";
 import { WORKSPACE_PATH } from "@/lib/workspace-routes";
 import { useWorkspaceStore } from "@/store/workspace";
 import { derivativeNumber, derivativeDate, derivativeBlockCode, derivativePositionIsExpired, derivativeUnrealized, derivativeOptionChain, derivativeExpiryLabel, derivativeQuoteSnapshotIsStale, derivativeProtectionSeed, derivativeSizedQuantity, derivativeInputErrors, derivativeCommandWasRejected, DerivativeRequestError, type DerivativeBlockCode } from "@/lib/derivatives-ui";
@@ -23,16 +25,6 @@ const KINDS: readonly DerivativeKind[] = ["perpetual", "future", "option"];
 interface DerivativesCopy {
   /* workspace shell */
   title: string;
-  navLabel: string;
-  workflowLabel: string;
-  markets: string;
-  research: string;
-  replay: string;
-  derivatives: string;
-  workspaceShortcut: (label: string, num: string) => string;
-  switchShortcut: (label: string, num: string) => string;
-  currentWorkspaceAria: string;
-  currentWorkspaceTitle: string;
   paperLiveOff: string;
   /* market plate */
   kinds: Record<DerivativeKind, string>;
@@ -242,16 +234,6 @@ interface DerivativesCopy {
 const DERIVATIVES_COPY: CopyTable<DerivativesCopy> = {
   en: {
     title: "/ Derivatives",
-    navLabel: "Workspace navigation",
-    workflowLabel: "Research workflow",
-    markets: "Markets",
-    research: "Research",
-    replay: "Replay",
-    derivatives: "Derivatives",
-    workspaceShortcut: (label, num) => `${label} workspace, shortcut ${num}`,
-    switchShortcut: (label, num) => `Switch to ${label} with ${num}`,
-    currentWorkspaceAria: "Current workspace: Derivatives, shortcut 4",
-    currentWorkspaceTitle: "Current workspace: Derivatives [4]",
     paperLiveOff: "PAPER · LIVE OFF",
     kinds: { perpetual: "Perpetuals", future: "Futures", option: "Options" },
     kindEyebrow: { perpetual: "PERPETUAL SWAP", future: "DATED FUTURE", option: "OPTION" },
@@ -455,16 +437,6 @@ const DERIVATIVES_COPY: CopyTable<DerivativesCopy> = {
   },
   zh: {
     title: "/ 衍生品",
-    navLabel: "工作区导航",
-    workflowLabel: "研究工作流",
-    markets: "行情",
-    research: "研究",
-    replay: "回放",
-    derivatives: "衍生品",
-    workspaceShortcut: (label, num) => `${label}工作区，快捷键 ${num}`,
-    switchShortcut: (label, num) => `按 ${num} 切换到${label}`,
-    currentWorkspaceAria: "当前工作区：衍生品，快捷键 4",
-    currentWorkspaceTitle: "当前工作区：衍生品 [4]",
     paperLiveOff: "模拟盘 · 实盘关闭",
     kinds: { perpetual: "永续合约", future: "交割合约", option: "期权" },
     kindEyebrow: { perpetual: "永续合约", future: "交割期货", option: "期权" },
@@ -1423,41 +1395,13 @@ export function DerivativesWorkspace(): React.JSX.Element {
       </Link>
       <h1 className="meta">{copy.title}</h1>
       <div className="topbar-divider h-5 w-[1px] bg-[var(--ak-border)] mx-1" />
-      <nav className="workspace-nav flex items-center gap-1 shrink-0" aria-label={copy.navLabel}>
-        <div className="workspace-flow-sequence flex items-center gap-1" role="group" aria-label={copy.workflowLabel}>
-          <Link
-            href={WORKSPACE_PATH.terminal}
-            className="workspace-tab px-3 py-1 text-xs font-sans font-medium text-[var(--ak-text-secondary)] hover:text-white transition-all shrink-0"
-            aria-label={copy.workspaceShortcut(copy.markets, "1")}
-            title={copy.switchShortcut(copy.markets, "1")}
-          >{copy.markets}</Link>
-          <Link
-            href={WORKSPACE_PATH.research}
-            className="workspace-tab px-3 py-1 text-xs font-sans font-medium text-[var(--ak-text-secondary)] hover:text-white transition-all shrink-0"
-            aria-label={copy.workspaceShortcut(copy.research, "2")}
-            title={copy.switchShortcut(copy.research, "2")}
-          >{copy.research}</Link>
-          <Link
-            href={WORKSPACE_PATH.replay}
-            className="workspace-tab px-3 py-1 text-xs font-sans font-medium text-[var(--ak-text-secondary)] hover:text-white transition-all shrink-0"
-            aria-label={copy.workspaceShortcut(copy.replay, "3")}
-            title={copy.switchShortcut(copy.replay, "3")}
-          >{copy.replay}</Link>
-          <span
-            className="workspace-tab active px-3 py-1 text-xs font-sans font-medium text-[var(--ak-text-primary)] bg-[var(--c-surface-2)] border-b-2 border-[var(--c-accent)] shadow-xs transition-all shrink-0 cursor-default"
-            aria-current="page"
-            aria-label={copy.currentWorkspaceAria}
-            title={copy.currentWorkspaceTitle}
-          >
-            {copy.derivatives}
-          </span>
-        </div>
-      </nav>
+      <WorkspaceNavigation active="derivatives" />
       <div className="flex-1" />
       <div className="topbar-status flex items-center gap-1.5 px-2.5 h-7 bg-[var(--ak-surface-sunken-2)] border border-[var(--ak-border-subtle)] rounded-xs whitespace-nowrap shrink-0 shadow-sm">
         <span className="w-1.5 h-1.5 rounded-full bg-[var(--ak-signal-success)] shrink-0" />
         <span className="text-[10px] font-mono text-[var(--ak-text-secondary)] font-semibold tracking-wider">{copy.paperLiveOff}</span>
       </div>
+      <AccountAccess />
       <EngineModel />
     </header>
 
@@ -1872,11 +1816,6 @@ export function DerivativesWorkspace(): React.JSX.Element {
       <span>{copy.localWorkspace(instrument ? `${instrument.nativeId} · ${instrument.settle}` : copy.noContract)}</span>
       <span>{copy.statusbar}</span>
     </footer>
-    <nav className="mobile-mode-nav derivatives-mobile-nav" aria-label={copy.navLabel}>
-      <Link href={WORKSPACE_PATH.terminal}>{copy.markets}</Link>
-      <Link href={WORKSPACE_PATH.research}>{copy.research}</Link>
-      <Link href={WORKSPACE_PATH.replay}>{copy.replay}</Link>
-      <Link href="/derivatives" aria-current="page" className="active">{copy.derivatives}</Link>
-    </nav>
+    <WorkspaceNavigation active="derivatives" mobile />
   </div></TabsPrimitive.Root>;
 }

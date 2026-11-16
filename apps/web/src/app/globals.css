@@ -57,6 +57,13 @@
   --ak-signal-success: var(--c-up);
   --ak-signal-danger: var(--c-down);
   --ak-text-primary: var(--c-fg);
+  --ak-surface-muted: var(--c-surface-2);
+  --ak-font-sans: var(--f-body);
+  --ak-font-mono: var(--f-mono);
+  --ak-font-command: var(--f-display);
+  --ak-focus-color: var(--c-accent);
+  --ak-focus-width: var(--ring);
+  --ak-focus-offset: var(--ring);
   --ak-text-secondary: var(--c-fg-3);
   --ak-signal-disabled: var(--c-fg-4);
 }
@@ -367,6 +374,7 @@ input[type="number"] {
   height: 100%;
   padding: 6px 0;
 }
+.workspace-flow-sequence { display: flex; align-items: stretch; gap: var(--s-1); height: 100%; min-width: 0; }
 
 /* Upstream .ak-tabs--block: the current item inverts — light slab, dark label.
    No underline, no accent colour: inversion IS the state. */
@@ -998,6 +1006,7 @@ input[type="number"] {
 .drag-handle:hover, .drag-handle:active { background: color-mix(in srgb, var(--mode) 45%, transparent); }
 
 /* ---- panel: the one container primitive ---- */
+.primary-rail,
 .left-rail,
 .chart-column,
 .inspector-panel,
@@ -3085,6 +3094,7 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
     border-top: var(--line) solid var(--c-line);
     padding-bottom: env(safe-area-inset-bottom);
   }
+  .mobile-mode-nav > .workspace-flow-sequence { display: contents; }
   .mobile-mode-nav button,
   .mobile-mode-nav a {
     display: flex;
@@ -3119,6 +3129,9 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
   .derivatives-topbar .workspace-nav { display: none; }
   .brand-lockup { font-size: 14px; }
   .brand-mark { width: 22px; height: 22px; }
+  .session-controls { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; gap: var(--s-1); }
+  .session-controls .topbar-status { padding-inline: var(--s-1); }
+  .topbar-actions { gap: 0; }
   .topbar-divider { display: none; }
   .metric-strip { grid-template-columns: repeat(3, 1fr); }
   .log-line { grid-template-columns: 48px 60px minmax(0, 1fr); }
@@ -3659,20 +3672,6 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
   font-size: var(--t-meta);
 }
 
-/* ── The workspace rail had no width of its own ──────────────────────
-   .workspace-layout is a flex row, and .primary-rail was allowed to be
-   sized by its text. Each mode names itself differently, so the rail
-   measured 197 / 232 / 255 / 284px depending on which mode was active,
-   and the chart's left edge jumped up to 207px every time you switched.
-   It also sat 45px wider than the watchlist it aligns with.
-   One measure for the rail: it lines up with the watchlist column and
-   stops carrying the chart sideways. */
-.workspace-layout > .primary-rail {
-  flex: 0 0 var(--rail-w);
-  width: var(--rail-w);
-  max-width: var(--rail-w);
-  overflow: hidden;
-}
 
 /* Rail content must not be able to argue with the measure. */
 .primary-rail > * { min-width: 0; }
@@ -4506,6 +4505,8 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
   .derivatives-topbar > .flex-1 { display: none; }
   .derivatives-topbar .topbar-status { grid-area: status; justify-self: start; }
   .derivatives-topbar .derivatives-engine-trigger { grid-area: engine; min-height: 44px; }
+  .derivatives-topbar .account-access { grid-area: title; justify-self: end; }
+  .derivatives-topbar h1 { display: none; }
 }
 
 @media (min-width: 761px) and (max-width: 880px) {
@@ -4515,6 +4516,7 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
   }
   .derivatives-topbar h1 { justify-self: start; }
   .derivatives-topbar .topbar-status { justify-self: end; }
+  .derivatives-topbar .account-access { grid-area: title; justify-self: end; }
 }
 
 @media (max-width: 520px) {
@@ -4713,4 +4715,74 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
 }
 @media (max-width: 560px) {
   .settings-option-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* Account inspection belongs to the same workbench and preserves its context. */
+.account-access { min-height: 32px; white-space: nowrap; }
+.account-access[aria-expanded="true"] { color: var(--ak-signal-info); border-color: var(--ak-signal-info); background: color-mix(in srgb, var(--ak-signal-info) 10%, var(--ak-surface-canvas)); }
+.account-overview { --ak-dialog-bg: var(--ak-surface-canvas); --ak-dialog-fg: var(--ak-text-primary); --ak-dialog-body-fg: var(--ak-text-primary); }
+.account-overview .nb-button,
+.account-overview [role="tab"] { min-height: 44px; min-width: 44px; }
+.account-overview-content { display: flex; flex-direction: column; gap: var(--ak-space-4); }
+.account-overview-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--ak-space-3); margin-bottom: var(--ak-space-4); }
+.account-overview-toolbar [role="tablist"] { min-width: 0; display: flex; gap: var(--ak-space-1); }
+.account-overview-toolbar [role="tab"] { padding-inline: var(--ak-space-3); white-space: nowrap; }
+.account-overview-boundary { display: grid; gap: var(--ak-space-2); padding: var(--ak-space-4); margin: 0 0 var(--ak-space-4); border-left: var(--ak-line-strong) solid var(--ak-signal-info); background: var(--ak-surface-muted); font-size: var(--t-label); line-height: 1.7; }
+.account-overview-boundary span { color: var(--ak-text-secondary); }
+.account-overview-status { display: flex; align-items: center; gap: var(--ak-space-2); padding: var(--ak-space-5) 0; color: var(--ak-text-secondary); }
+.account-overview-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--ak-space-3); margin-bottom: var(--ak-space-4); padding-block: var(--ak-space-3); border-block: var(--ak-line-hairline) solid var(--c-line-strong); }
+.account-overview-summary dt { color: var(--ak-text-secondary); font-size: var(--t-label); }
+.account-overview-summary dd { margin: var(--ak-space-1) 0 0; font-family: var(--ak-font-mono); font-size: var(--t-h1); font-variant-numeric: tabular-nums; }
+.account-overview-wallets { display: grid; gap: var(--ak-space-3); }
+.account-wallet { border: var(--ak-line-hairline) solid var(--c-line-strong); background: var(--ak-surface-panel); }
+.account-wallet-heading { display: flex; align-items: center; gap: var(--ak-space-3); padding: var(--ak-space-4); min-height: 56px; cursor: pointer; }
+.account-wallet-heading > span:first-child { min-width: 0; flex: 1; }
+.account-wallet-heading strong { font-size: var(--t-body); overflow-wrap: anywhere; }
+.account-wallet-heading small { display: block; color: var(--ak-text-secondary); font-size: var(--t-label); margin-top: var(--ak-space-1); }
+.account-wallet-heading::after { content: "+"; color: var(--ak-signal-info); font-family: var(--ak-font-mono); font-size: var(--t-h2); }
+.account-wallet[open] > .account-wallet-heading::after { content: "−"; }
+.account-wallet-heading:hover { background: var(--ak-surface-muted); }
+.account-wallet-count { color: var(--ak-text-secondary); font-size: var(--t-meta); white-space: nowrap; }
+.account-wallet-body { display: grid; gap: var(--ak-space-3); padding: 0 var(--ak-space-4) var(--ak-space-4); }
+.account-wallet-body > .nb-button { justify-self: start; }
+.account-balances-table { width: 100%; }
+.account-balances-table th:not(:first-child), .account-balances-table td { text-align: right; font-family: var(--ak-font-mono); font-variant-numeric: tabular-nums; }
+.account-balances-table th small { display: block; color: var(--ak-text-secondary); font-size: var(--t-micro); font-weight: 400; }
+.account-position-list { display: grid; gap: var(--ak-space-2); }
+.account-position { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ak-space-1) var(--ak-space-3); padding-block: var(--ak-space-2); border-top: var(--ak-line-hairline) solid var(--c-line); font-size: var(--t-label); }
+.account-position strong { overflow-wrap: anywhere; }
+.account-position span { font-family: var(--ak-font-mono); }
+.account-position small { grid-column: 1 / -1; color: var(--ak-text-secondary); font-size: var(--t-meta); overflow-wrap: anywhere; }
+.account-wallet-facts { display: flex; flex-wrap: wrap; gap: var(--ak-space-4); font-size: var(--t-label); }
+.account-wallet-facts dt { color: var(--ak-text-secondary); }
+.account-wallet-facts dd { margin: var(--ak-space-1) 0 0; font-family: var(--ak-font-mono); overflow-wrap: anywhere; }
+.account-overview-timestamp { margin-top: var(--ak-space-3); color: var(--ak-text-secondary); font-size: var(--t-meta); }
+.account-overview-empty { display: grid; justify-items: start; gap: var(--ak-space-3); padding: var(--ak-space-5) 0; line-height: 1.6; }
+.account-overview-empty strong { color: var(--ak-text-primary); }
+.account-overview-error { display: grid; gap: var(--ak-space-3); }
+.account-overview-error .nb-button { justify-self: start; }
+.account-overview-error details { font-size: var(--t-label); overflow-wrap: anywhere; }
+.account-overview-footer { display: flex; align-items: center; gap: var(--ak-space-4); }
+.account-overview-footer p { margin: 0; flex: 1; color: var(--ak-text-secondary); font-size: var(--t-meta); line-height: 1.6; }
+.account-connections { display: grid; gap: var(--ak-space-5); }
+.account-connections h3 { margin-bottom: var(--ak-space-2); font-size: var(--t-h2); }
+.account-connections p { line-height: 1.7; font-size: var(--t-label); }
+.account-connections-note { color: var(--ak-text-secondary); margin-top: var(--ak-space-2); }
+.account-connector-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ak-space-2); margin-top: var(--ak-space-3); list-style: none; }
+.account-connector-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ak-space-2); padding: var(--ak-space-3); background: var(--ak-surface-muted); border: var(--ak-line-hairline) solid var(--c-line-strong); }
+.account-connector-list span { color: var(--ak-signal-info); font-size: var(--t-micro); }
+.account-connector-list small { grid-column: 1 / -1; color: var(--ak-text-secondary); font-size: var(--t-meta); }
+.account-native-connections { display: grid; gap: var(--ak-space-2); padding-left: var(--ak-space-4); margin-bottom: var(--ak-space-3); }
+.workspace-grid > [hidden] { display: none; }
+@media (max-width: 560px) {
+  .account-connector-list { grid-template-columns: minmax(0, 1fr); }
+  .account-wallet-heading, .account-wallet-body { padding-inline: var(--ak-space-3); }
+  .account-overview-summary { gap: var(--ak-space-2); }
+  .account-overview-summary dt { font-size: var(--t-meta); }
+  .account-wallet-count { display: none; }
+  .account-overview-footer { align-items: start; }
+}
+
+@media (max-width: 560px), (hover: none), (pointer: coarse) {
+  .account-access, .account-overview button { min-width: 44px; min-height: 44px; }
 }

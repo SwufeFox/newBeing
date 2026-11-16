@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -25,6 +24,8 @@ import { Watchlist } from "@/components/watchlist";
 import { Decoded } from "@/components/decoded";
 import { WATCHLIST_DRAG_TYPE } from "@/components/watchlist";
 import { WorkspaceSync } from "@/components/workspace-sync";
+import { WorkspaceNavigation, type WorkbenchView } from "@/components/workspace-navigation";
+import { AccountAccess } from "@/components/account-access";
 import { Button } from "@/components/ui/button";
 import { backtestReplayRequest } from "@/lib/backtest-replay";
 import { SettingsDialog } from "@/components/settings-dialog";
@@ -65,22 +66,10 @@ const EMPTY_REPLAY_BARS: readonly Candle[] = [];
  * the same navigation, status and command chrome.
  */
 interface ShellCopy {
-  markets: string;
-  research: string;
-  replay: string;
-  derivatives: string;
   terminalName: string;
   researchName: string;
   replayName: string;
   paperOnly: string;
-  navLabel: string;
-  workflowLabel: string;
-  workspaceShortcut: (label: string, num: string) => string;
-  switchShortcut: (label: string, num: string) => string;
-  derivativesAria: string;
-  derivativesTitle: string;
-  derivativesLinkAria: string;
-  derivativesLinkTitle: string;
   executionAria: (name: string) => string;
   loading: string;
   marketAria: (name: string) => string;
@@ -102,22 +91,10 @@ interface ShellCopy {
 
 const SHELL_COPY: CopyTable<ShellCopy> = {
   en: {
-    markets: "Markets",
-    research: "Research",
-    replay: "Replay",
-    derivatives: "Derivatives",
     terminalName: "Markets",
     researchName: "Research",
     replayName: "Replay",
     paperOnly: "PAPER ONLY",
-    navLabel: "Workspace navigation",
-    workflowLabel: "Research workflow",
-    workspaceShortcut: (label, num) => `${label} workspace, shortcut ${num}`,
-    switchShortcut: (label, num) => `Switch to ${label} with ${num}`,
-    derivativesAria: "Derivatives market mode, shortcut 4",
-    derivativesTitle: "Switch to Derivatives with 4",
-    derivativesLinkAria: "Derivatives market mode",
-    derivativesLinkTitle: "Open Derivatives",
     executionAria: (name) => `Execution mode: paper-only. Live trading disabled. Active workspace: ${name}.`,
     loading: "Loading local workspace…",
     marketAria: (name) => `${name} market workspace`,
@@ -137,22 +114,10 @@ const SHELL_COPY: CopyTable<ShellCopy> = {
     openHotkeys: "Open Hotkeys Guide",
   },
   zh: {
-    markets: "行情",
-    research: "研究",
-    replay: "回放",
-    derivatives: "衍生品",
     terminalName: "行情",
     researchName: "研究",
     replayName: "回放",
     paperOnly: "仅模拟盘",
-    navLabel: "工作区导航",
-    workflowLabel: "研究工作流",
-    workspaceShortcut: (label, num) => `${label}工作区，快捷键 ${num}`,
-    switchShortcut: (label, num) => `按 ${num} 切换到${label}`,
-    derivativesAria: "衍生品市场模式，快捷键 4",
-    derivativesTitle: "按 4 切换到衍生品",
-    derivativesLinkAria: "衍生品市场模式",
-    derivativesLinkTitle: "打开衍生品",
     executionAria: (name) => `执行模式：仅模拟盘。实盘交易已禁用。当前工作区：${name}。`,
     loading: "正在加载本地工作区…",
     marketAria: (name) => `${name}行情工作区`,
@@ -722,8 +687,8 @@ function SymbolPicker({ disabled = false }: { disabled?: boolean }): React.JSX.E
     void loadSavedRun(resultId, { failed: copy.runLoadFailed, unreadable: copy.runUnreadable })
       .then((payload) => {
         setBacktest(payload);
-        setDockTab("backtest");
         setWorkspace("research");
+        setDockTab("backtest");
         if (window.location.pathname !== runPath(resultId)) window.history.pushState({ runId: resultId }, "", runPath(resultId));
         setOpen(false);
       })
@@ -1290,14 +1255,16 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
     setMobileRailOpen(false);
     if (next !== "replay") setReplayPlaying(false);
     const current = useWorkspaceStore.getState();
-    if (next === "research") {
-      if (current.activeWorkspace === next && current.inspectorTab === "strategy" && current.dockTab === "backtest") return;
-      useWorkspaceStore.setState({ activeWorkspace: next, inspectorTab: "strategy", dockTab: "backtest" });
-      return;
-    }
     if (current.activeWorkspace === next) return;
     setWorkspace(next);
   }, [setWorkspace]);
+
+  const navigateWorkbench = useCallback((view: WorkbenchView): void => {
+    if (view === "derivatives") {
+      if (useWorkspaceStore.getState().activeWorkspace === "replay") setPage("terminal");
+      router.push("/derivatives");
+    } else setPage(view);
+  }, [router, setPage]);
 
   /* A pasted link or the back button names the view; the shell follows it. The
      URL is already correct here, so this never pushes again.
@@ -1374,6 +1341,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const showResearchRail = workspace === "research" && sidebarOpen;
   const showsWatchlist = workspace === "terminal" && sidebarOpen;
+  const showsSidebar = showsWatchlist || showResearchRail;
   const [researchRailVisited, setResearchRailVisited] = useState(showResearchRail);
   const [watchlistVisited, setWatchlistVisited] = useState(showsWatchlist);
   // Latch visibility during render so the rails stay mounted (state intact)
@@ -1410,6 +1378,8 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
       /* A modal owns the keyboard: its own Esc handling and focus trap must not
          race the workspace shortcuts. */
       if (document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented || event.isComposing || event.altKey) return;
+      if ((event.ctrlKey || event.metaKey) && event.key !== "Enter" && event.key.toLowerCase() !== "b") return;
 
       if (event.key === "1") {
         setPage("terminal");
@@ -1418,10 +1388,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
       } else if (event.key === "3") {
         setPage("replay");
       } else if (event.key === "4") {
-        if (useWorkspaceStore.getState().activeWorkspace === "replay") {
-          setPage("terminal");
-        }
-        router.push("/derivatives");
+        navigateWorkbench("derivatives");
       } else if (event.key === "?" || (event.key === "/" && event.shiftKey)) {
         event.preventDefault();
         setShowHotkeys((prev) => !prev);
@@ -1512,7 +1479,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [setPage, workspaceReady, watchlist, symbol, exchange, timeframe, router]);
+  }, [setPage, workspaceReady, watchlist, symbol, exchange, timeframe, navigateWorkbench]);
 
   const runBacktest = useCallback(async (): Promise<void> => {
     const canApply = captureWorkspaceSelection();
@@ -1884,13 +1851,8 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
   const sideWidth = Math.min(workspace === "research"
     ? Math.max(layout.inspectorWidth, 380)
     : Math.max(layout.inspectorWidth, 320), sideLimit);
-  const gridColumns = showsWatchlist
-    ? `${railWidth}px 5px minmax(0, 1fr) 5px ${sideWidth}px`
-    : `minmax(0, 1fr) 5px ${sideWidth}px`;
-
-  const col = showsWatchlist
-    ? { rail: 1, railDrag: 2, chart: 3, inspectorDrag: 4, inspector: 5 }
-    : { rail: 0, railDrag: 0, chart: 1, inspectorDrag: 2, inspector: 3 };
+  const gridColumns = `${showsSidebar ? railWidth : 0}px ${showsSidebar ? 5 : 0}px minmax(0, 1fr) 5px ${sideWidth}px`;
+  const col = { rail: 1, railDrag: 2, chart: 3, inspectorDrag: 4, inspector: 5 };
 
   /* What the chart column keeps before the dock may take the rest. Research
      stacks a toolbar, a wrapping OHLC/indicator strip and a wrapped attribution
@@ -1923,26 +1885,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
 
               <div className="h-5 w-[1px] bg-[var(--ak-border)] mx-0.5 opacity-50" />
 
-              <nav className="nav-cockpit flex items-center gap-1 shrink-0" aria-label={shell.navLabel}>
-                <div className="workspace-flow-sequence flex items-center gap-1" role="group" aria-label={shell.workflowLabel}>
-                  {([ ["terminal", shell.markets, "1"], ["research", shell.research, "2"], ["replay", shell.replay, "3"] ] as const).map(([item, label, num]) => (
-                    <button
-                      key={item}
-                      data-testid={`workspace-${item}`}
-                      aria-current={workspace === item ? "page" : undefined}
-                      aria-label={shell.workspaceShortcut(label, num)}
-                      className={`workspace-tab relative px-3 py-1 text-xs font-sans font-medium transition-all ${workspace === item ? "active text-[var(--ak-text-primary)] bg-[var(--c-surface-2)] border-b-2 border-[var(--c-accent)] shadow-xs" : "text-[var(--ak-text-secondary)] hover:text-white hover:bg-[var(--ak-surface-sunken)]"}`}
-                      onClick={() => setPage(item)}
-                      title={shell.switchShortcut(label, num)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                  <Link href="/derivatives" className="workspace-tab px-3 py-1 text-xs font-sans font-medium text-[var(--ak-text-secondary)] hover:text-white transition-all shrink-0" aria-label={shell.derivativesAria} title={shell.derivativesTitle}>
-                    {shell.derivatives}
-                  </Link>
-                </div>
-              </nav>
+              <WorkspaceNavigation active={workspace} onNavigate={navigateWorkbench} />
             </div>
 
             {/* Wing 2: Central Cockpit Pod (Symbol Search, Timeframe, Exchange) */}
@@ -1984,11 +1927,12 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
             </div>
 
             {/* Wing 3: Session Status & Tactical Actions */}
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="session-controls flex items-center gap-2 shrink-0">
               <div className="topbar-status flex items-center gap-1.5 px-2.5 h-7 bg-[var(--ak-surface-sunken-2)] border border-[var(--ak-border-subtle)] whitespace-nowrap shrink-0 shadow-sm" aria-label={shell.executionAria(workspaceName)}>
                 <span className="w-1.5 h-1.5 rounded-full bg-[var(--ak-signal-success)] shrink-0" />
                 <span className="text-[10px] font-mono text-[var(--ak-text-secondary)] font-semibold tracking-wider">{shell.paperOnly}</span>
               </div>
+              <AccountAccess onOpenMarkets={() => setPage("terminal")} />
 
               <div className="h-5 w-[1px] bg-[var(--ak-border)] mx-0.5 opacity-50" />
 
@@ -2113,21 +2057,21 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
             prints this on screen; the heading only names it for assistive
             technology. */}
         <h1 className="sr-only">{workspaceName} · {symbol} · {timeframe}</h1>
-        {workspace !== "replay" && (showResearchRail || researchRailVisited || mobileResearchOpen) && (
-          <div className={`primary-rail p-2.5 bg-[var(--ak-surface-canvas)] border-r border-[var(--ak-border-strong)] space-y-3 font-mono text-xs${mobileResearchOpen ? " is-mobile-open" : ""}`} aria-label={copy.activeWorkspace} hidden={!showResearchRail && !mobileResearchOpen}>
-            {mobileResearchOpen && <div className="mobile-rail-backdrop" onClick={() => setMobileRailOpen(false)} aria-hidden="true" />}
-            {mobileResearchOpen && (
-              <button type="button" ref={mobileRailCloseRef} className="mobile-rail-close" aria-label={shell.closeDrawer} onClick={() => setMobileRailOpen(false)}>
-                <PanelLeftClose size={13} /> {copy.railClose}
-              </button>
-            )}
-            <RailStrategyRoster />
-            <RailRunHistory />
-          </div>
-        )}
 
         <section className="market-canvas" aria-label={shell.marketAria(workspaceName)}>
           <div className="workspace-grid" style={{ gridTemplateColumns: gridColumns, gridTemplateRows: `minmax(0, 1fr) 5px min(${dockHeight}px, max(150px, calc(100% - ${chartFloor}px)))` }}>
+            {workspace !== "replay" && (showResearchRail || researchRailVisited || mobileResearchOpen) && (
+              <div className={`primary-rail p-2.5 bg-[var(--ak-surface-canvas)] space-y-3 font-mono text-xs${mobileResearchOpen ? " is-mobile-open" : ""}`} style={{ gridColumn: col.rail, gridRow: "1 / 4" }} aria-label={copy.activeWorkspace} hidden={!showResearchRail && !mobileResearchOpen}>
+                {mobileResearchOpen && <div className="mobile-rail-backdrop" onClick={() => setMobileRailOpen(false)} aria-hidden="true" />}
+                {mobileResearchOpen && (
+                  <button type="button" ref={mobileRailCloseRef} className="mobile-rail-close" aria-label={shell.closeDrawer} onClick={() => setMobileRailOpen(false)}>
+                    <PanelLeftClose size={13} /> {copy.railClose}
+                  </button>
+                )}
+                <RailStrategyRoster />
+                <RailRunHistory />
+              </div>
+            )}
             {workspace !== "replay" && (showsWatchlist || watchlistVisited || mobileWatchlistOpen) && (
               <div className={`left-rail${mobileWatchlistOpen ? " is-mobile-open" : ""}`} style={{ gridColumn: col.rail, gridRow: "1 / 4" }} hidden={!showsWatchlist && !mobileWatchlistOpen}>
                 {mobileWatchlistOpen && <div className="mobile-rail-backdrop" onClick={() => setMobileRailOpen(false)} aria-hidden="true" />}
@@ -2139,7 +2083,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
                 <Watchlist disabled={(!showsWatchlist && !mobileWatchlistOpen) || replayLocked} selectedSummary={summary} selectedStale={Boolean(summaryError)} />
               </div>
             )}
-            {showsWatchlist && (
+            {showsSidebar && (
               <DragHandle direction="horizontal" onDelta={resizeWatchlist} style={{ gridColumn: col.railDrag, gridRow: "1 / 4" }} />
             )}
 
@@ -2258,22 +2202,7 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
         </section>
       </main>
 
-      <nav className="mobile-mode-nav flex justify-around p-2 bg-[var(--ak-surface-canvas)] border-t border-[var(--ak-border-strong)]" aria-label={shell.navLabel}>
-        {([[ "terminal", shell.markets ], [ "research", shell.research ], [ "replay", shell.replay ]] as const).map(([item, label]) => (
-          <button
-            key={item}
-            type="button"
-            aria-current={workspace === item ? "page" : undefined}
-            className={workspace === item ? "active" : undefined}
-            onClick={() => setPage(item)}
-          >
-            {label}
-          </button>
-        ))}
-        <Link href="/derivatives" aria-label={shell.derivativesLinkAria} title={shell.derivativesLinkTitle} className="mobile-mode-link">
-          {shell.derivatives}
-        </Link>
-      </nav>
+      <WorkspaceNavigation active={workspace} mobile onNavigate={navigateWorkbench} />
 
       <footer className="statusbar flex items-center justify-between px-3 py-1 bg-[var(--ak-surface-canvas)] border-t border-[var(--ak-border-strong)] text-[10px] font-mono text-[var(--ak-text-secondary)]">
         <div className="flex items-center gap-2">

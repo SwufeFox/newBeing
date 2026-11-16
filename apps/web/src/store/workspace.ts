@@ -10,10 +10,18 @@ export type DockTab = "positions" | "orders" | "history" | "backtest" | "sweep" 
 export type PaperAccountMode = "legacy" | "shared-spot";
 export interface ReplayJournalDraft { notes: string; tags: string }
 
+interface WorkspaceViewTabs { inspectorTab: InspectorTab; dockTab: DockTab }
+const DEFAULT_VIEW_TABS: Record<WorkspaceState["activeWorkspace"], WorkspaceViewTabs> = {
+  terminal: { inspectorTab: "book", dockTab: "positions" },
+  research: { inspectorTab: "strategy", dockTab: "backtest" },
+  replay: { inspectorTab: "context", dockTab: "positions" },
+};
+
 export interface WorkspaceStore extends WorkspaceState {
   watchlist: string[];
   inspectorTab: InspectorTab;
   dockTab: DockTab;
+  workspaceViews: Partial<Record<WorkspaceState["activeWorkspace"], WorkspaceViewTabs>>;
   strategyParameters: StrategyParameters;
   backtestConfig: BacktestConfig;
   backtest: BacktestResult | null;
@@ -61,7 +69,7 @@ type PersistedWorkspaceState = Pick<WorkspaceStore,
   "symbol" | "timeframe" | "exchange" | "mode" | "selectedStrategyId" |
   "activeBacktestId" | "activeReplayId" | "visibleRange" | "layout" | "watchlist" |
   "inspectorTab" | "dockTab" | "strategyParameters" | "backtestConfig" | "syncUpdatedAt" |
-  "paperAccountMode" | "replayJournalDrafts">;
+  "paperAccountMode" | "replayJournalDrafts" | "workspaceViews">;
 
 /** Coalesce rapid store writes (chart pan, splitter drag, typing) so a pointer
  *  gesture does not serialize and flush localStorage on every event. Pending
@@ -82,6 +90,7 @@ function createDeferredStorage<S>(): PersistStorage<S> {
   return {
     getItem: (name) => {
       if (typeof window === "undefined") return null;
+      if (pending?.name === name) return pending.value;
       try {
         const raw = window.localStorage.getItem(name);
         return raw ? JSON.parse(raw) as StorageValue<S> : null;
@@ -105,7 +114,8 @@ export const useWorkspaceStore = create<WorkspaceStore>()(persist((set) => ({
   ...DEFAULT_WORKSPACE_STATE,
   watchlist: ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT"],
   inspectorTab: "book",
-  dockTab: "backtest",
+  dockTab: "positions",
+  workspaceViews: {},
   strategyParameters: firstStrategy ? { ...firstStrategy.defaults } : {},
   backtestConfig: { initialCapital: 10_000, positionFraction: 0.95, feeRate: 0.001, slippageRate: 0.0005, allowShorts: false },
   backtest: null,
@@ -141,9 +151,26 @@ export const useWorkspaceStore = create<WorkspaceStore>()(persist((set) => ({
   })),
 
   setTimeframe: (timeframe) => set({ timeframe, visibleRange: { from: null, to: null } }),
-  setWorkspace: (activeWorkspace) => set({ activeWorkspace }),
-  setInspectorTab: (inspectorTab) => set({ inspectorTab }),
-  setDockTab: (dockTab) => set({ dockTab }),
+  setWorkspace: (activeWorkspace) => set((state) => {
+    if (state.activeWorkspace === activeWorkspace) return state;
+    const nextView = state.workspaceViews[activeWorkspace] ?? DEFAULT_VIEW_TABS[activeWorkspace];
+    return {
+      activeWorkspace,
+      ...nextView,
+      workspaceViews: {
+        ...state.workspaceViews,
+        [state.activeWorkspace]: { inspectorTab: state.inspectorTab, dockTab: state.dockTab },
+      },
+    };
+  }),
+  setInspectorTab: (inspectorTab) => set((state) => ({
+    inspectorTab,
+    workspaceViews: { ...state.workspaceViews, [state.activeWorkspace]: { inspectorTab, dockTab: state.dockTab } },
+  })),
+  setDockTab: (dockTab) => set((state) => ({
+    dockTab,
+    workspaceViews: { ...state.workspaceViews, [state.activeWorkspace]: { inspectorTab: state.inspectorTab, dockTab } },
+  })),
   setLayout: (layout) => set({ layout }),
   setVisibleRange: (visibleRange) => set({ visibleRange }),
   setStrategy: (selectedStrategyId, strategyParameters) => set({ selectedStrategyId, strategyParameters }),
@@ -228,6 +255,7 @@ export const useWorkspaceStore = create<WorkspaceStore>()(persist((set) => ({
     syncUpdatedAt: state.syncUpdatedAt,
     paperAccountMode: state.paperAccountMode,
     replayJournalDrafts: state.replayJournalDrafts,
+    workspaceViews: state.workspaceViews,
   }),
 }));
 

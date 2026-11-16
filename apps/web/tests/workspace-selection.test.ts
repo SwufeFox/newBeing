@@ -10,7 +10,7 @@ const session: ReplaySession = {
 };
 
 beforeEach(() => {
-  useWorkspaceStore.setState({ ...DEFAULT_WORKSPACE_STATE, activeWorkspace: "research", activeReplayId: null });
+  useWorkspaceStore.setState({ ...DEFAULT_WORKSPACE_STATE, activeWorkspace: "research", activeReplayId: null, inspectorTab: "strategy", dockTab: "backtest", workspaceViews: {} });
 });
 
 describe("Replay selection fencing", () => {

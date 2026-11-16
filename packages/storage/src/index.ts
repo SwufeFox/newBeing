@@ -10,4 +10,5 @@ export * from "./previews.js";
 export * from "./replay.js";
 export * from "./schema.js";
 export * from "./snapshots.js";
+export * from "./account-overview.js";
 export * from "./research.js";

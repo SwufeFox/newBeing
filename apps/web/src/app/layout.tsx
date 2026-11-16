@@ -1,16 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Noto_Sans_SC } from "next/font/google";
 import "./globals.css";
-
-// CJK body face only. The display/label/mono faces are self-hosted in
-// app/fonts.css (Novecento Sans Wide, Bender, JetBrains Mono) — the real
-// Arknights type roles, not a serif.
-const notoSans = Noto_Sans_SC({
-  subsets: ["latin"],
-  weight: ["400", "500", "700", "900"],
-  variable: "--font-noto-sans",
-  display: "swap",
-});
 
 export const metadata: Metadata = {
   title: "newBeing — Trading Workstation",
@@ -29,7 +18,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
        inline script below writes the device's stored colour-vision mode and
        language onto <html> before hydration, so the root element is *meant* to
        differ from the server HTML. Every other node must still match. */
-    <html lang="en" data-ak-theme="terminal" className={notoSans.variable} suppressHydrationWarning>
+    <html lang="en" data-ak-theme="terminal" suppressHydrationWarning>
       <head>
         {/* Colour-vision mode and language are paint-time decisions: read them
             during head parsing so a deuteranopia reader never sees the red/green

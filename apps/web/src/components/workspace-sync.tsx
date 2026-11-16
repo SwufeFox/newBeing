@@ -2,7 +2,8 @@
 
 import { useEffect } from "react";
 import { replayIdentity, toSharedWorkspaceState, useWorkspaceStore } from "@/store/workspace";
-import type { WorkspaceState } from "@newbeing/core";
+import { SUPPORTED_EXCHANGES, type ExchangeId, type WorkspaceState } from "@newbeing/core";
+import { WORKSPACE_PATH } from "@/lib/workspace-routes";
 
 interface WorkspaceEnvelope {
   state: WorkspaceState;
@@ -197,7 +198,7 @@ export function WorkspaceSync(): null {
     };
 
     const synchronize = async (): Promise<void> => {
-      await useWorkspaceStore.persist.rehydrate();
+      if (!useWorkspaceStore.persist.hasHydrated()) await useWorkspaceStore.persist.rehydrate();
       if (stopped) return;
       const readRevision = revision;
       const remote = await readRemote();
@@ -221,8 +222,23 @@ export function WorkspaceSync(): null {
       } else {
         lastSyncedJson = currentJson();
       }
+      const location = new URL(window.location.href);
+      const handoffExchange = location.searchParams.get("exchange");
+      const handoffSymbol = location.searchParams.get("symbol");
+      const handoffAccount = location.searchParams.get("account");
+      if (location.pathname === WORKSPACE_PATH.terminal && handoffExchange && SUPPORTED_EXCHANGES.includes(handoffExchange as ExchangeId)
+        && handoffSymbol && /^[A-Z0-9]{2,20}\/[A-Z0-9]{2,20}$/.test(handoffSymbol) && (handoffAccount === "legacy" || handoffAccount === "shared-spot")) {
+        const store = useWorkspaceStore.getState();
+        store.setWorkspace("terminal");
+        store.setExchange(handoffExchange as ExchangeId);
+        store.setSymbol(handoffSymbol);
+        store.setPaperAccountMode(handoffAccount);
+        store.setDockTab("positions");
+        window.history.replaceState(null, "", WORKSPACE_PATH.terminal);
+      }
       ready = true;
       useWorkspaceStore.getState().setWorkspaceReady(true);
+      if (!isSending && currentJson() !== lastSyncedJson) void sendState();
       poll = window.setInterval(() => { void pollRemote(); }, 3_000);
       document.addEventListener("visibilitychange", refreshWhenVisible);
       window.addEventListener("focus", refreshWhenVisible);

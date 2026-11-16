@@ -1,3 +1,5 @@
+@import "./noto-sans-sc.css";
+
 /* ============================================================
    Arknights typefaces — self-hosted, taken from prts-design
    (MooncellWiki/prts-design, extracted from the official site + torappu).
@@ -6,7 +8,8 @@
      display  → Novecento Sans Wide   — wide geometric caps for titles/plates
      label    → Bender                — HUD numerals and status values
      mono     → JetBrains Mono        — tabular data, micro-labels
-   The CJK body face (Noto Sans SC) comes from next/font.
+   The CJK body face (Noto Sans SC) is self-hosted in noto-sans-sc.css.
+   Its SIL Open Font License is in public/fonts/noto-sans-sc/OFL.txt.
    ============================================================ */
 
 @font-face {
