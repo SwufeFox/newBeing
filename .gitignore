@@ -10,6 +10,7 @@ test-results/
 .env.local
 *.log
 *.tsbuildinfo
+next-env.d.ts
 .alma-snapshots
 
 # Local development evidence: screenshots and probe scripts are working

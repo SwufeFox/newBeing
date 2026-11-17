@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
-import { setTrainingWorkspace } from "./replay-api.js";
+import type { AccountOverview } from "@newbeing/application";
+import { queueTraining, reloadTraining, seedTraining, setTrainingWorkspace, trainingCandles } from "./replay-api.js";
 
 const accountButton = "Account overview and market connections";
 
@@ -62,16 +63,32 @@ test("account handoff from Derivatives opens the matching shared wallet", async 
   const headers = { Origin: baseURL };
   const opened = await request.post("/api/spot", { headers, data: { action: "open", exchange: "binance", quote: "USDT" } });
   expect(opened.ok()).toBeTruthy();
+  const { account } = await opened.json() as { account: { id: string } };
   await page.goto("/derivatives");
+  const accountsRead = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/accounts");
   await page.getByRole("button", { name: accountButton }).click();
+  const accountsResponse = await accountsRead;
+  expect(accountsResponse.status()).toBe(200);
+  const overview = await accountsResponse.json() as AccountOverview;
+  const wallet = overview.wallets.find((candidate) => candidate.id === account.id);
+  if (!wallet) throw new Error("Opened shared wallet is missing from the account overview.");
+  expect(wallet).toMatchObject({ kind: "shared-spot", venue: "binance", settlement: "USDT" });
+  const recordedSymbol = wallet.symbol?.endsWith("/USDT") ? wallet.symbol
+    : wallet.positions.find((position) => position.symbol?.endsWith("/USDT"))?.symbol;
   const dialog = page.getByRole("dialog", { name: "Account overview", exact: true });
   const shared = dialog.locator(".account-wallet").filter({ hasText: "Shared spot Paper wallet" });
   await expect(shared).toHaveCount(1);
   if (await shared.getAttribute("open") === null) await shared.locator("summary").click();
   await shared.getByRole("button", { name: "Open wallet", exact: true }).click();
+  if (!recordedSymbol) {
+    await shared.getByRole("region", { name: "Choose a market for this wallet", exact: true }).getByRole("button", { name: "BTC/USDT", exact: true }).click();
+  }
   await page.waitForURL(/\/w\/markets$/);
+  await expect(page.getByRole("combobox", { name: "Exchange", exact: true })).toHaveValue("binance");
+  await expect(page.getByRole("combobox", { name: "Search market [/]", exact: true })).toHaveValue(recordedSymbol ?? "BTC/USDT");
   await expect(page.getByRole("combobox", { name: "Paper wallet", exact: true })).toHaveValue("shared-spot");
-  await expect(page.getByTestId("shared-spot-ticket")).toBeVisible();
+  await page.getByTestId("shared-spot-ticket").and(page.locator('[data-loaded="true"]')).waitFor({ state: "visible" });
+  await expect(page.getByText(account.id, { exact: true })).toBeVisible();
 });
 
 test("account failures remain actionable and Replay never reads ordinary wallets", async ({ page }) => {
@@ -110,4 +127,41 @@ test("a denied clipboard write never reports an order ID as copied", async ({ pa
   await copy.click();
   await expect(page.getByRole("alert").filter({ hasText: "Copy failed." })).toBeVisible();
   await expect(copy).not.toContainText("COPIED");
+});
+
+test.describe("Replay workspace handoff", () => {
+  test.use({ extraHTTPHeaders: { origin: new URL(process.env.PLAYWRIGHT_BASE_URL ?? "http://127.0.0.1:3100").origin } });
+
+  test("Derivatives keeps Replay orders and returns directly to Replay on Back", async ({ page, request }) => {
+    test.skip(process.env.PLAYWRIGHT_API_STUBS === "1", "This handoff needs the real Replay ledger and server candle fixtures.");
+    const candles = await trainingCandles(request);
+    const seeded = await seedTraining(request, candles[600]!);
+    const queued = await queueTraining(request, seeded, { side: "buy", type: "market", quantity: 0.001 });
+    let resumeNavigation!: () => void;
+    const navigationGate = new Promise<void>((resolve) => { resumeNavigation = resolve; });
+    await page.route((url) => url.pathname === "/derivatives", async (route) => {
+      await navigationGate;
+      await route.continue();
+    });
+
+    try {
+      await page.goto("/w/replay");
+      await expect(page.getByTestId("replay-step")).toBeEnabled();
+      await page.getByTestId("workspace-derivatives").click();
+      await expect(page.locator(".workspace-transition-status")).toBeVisible();
+      resumeNavigation();
+      await page.waitForURL(/\/derivatives$/);
+
+      await page.goBack();
+      await page.waitForURL(/\/w\/replay$/);
+      await expect(page.getByTestId("replay-step")).toBeEnabled();
+      const resumed = await reloadTraining(request, seeded.session.id);
+      expect(resumed.session.status).toBe("active");
+      expect(resumed.session.cursor).toBe(queued.snapshot.session.cursor);
+      expect(resumed.execution.fills).toEqual(queued.snapshot.execution.fills);
+      expect(resumed.orders.find((order) => order.clientOrderId === queued.orderId)).toMatchObject({ status: "submitted", fillPrice: null });
+    } finally {
+      resumeNavigation();
+    }
+  });
 });

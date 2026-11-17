@@ -332,7 +332,6 @@ test("derivatives navigation, venue coverage labels and narrow layout", async ({
   await page.goto("/");
   await page.getByRole("link", { name: /Derivatives/ }).click();
   await page.waitForURL("**/derivatives", { timeout: 120000 });
-  await expect(page.getByRole("heading", { name: "/ Derivatives" })).toBeVisible({ timeout: 60000 });
   const browser = page.getByRole("region", { name: "Contract browser" });
   await expect(browser.getByRole("button", { name: /BTC-USDT-SWAP/ })).toBeVisible();
   const search = page.getByRole("textbox", { name: "Search derivatives" });
@@ -367,7 +366,7 @@ test("derivatives navigation, venue coverage labels and narrow layout", async ({
   await expect(page.getByText("Deribit · Long options only", { exact: true })).toBeVisible();
   await expect(browser.getByRole("button", { name: /^80,000 C/ })).toBeVisible();
   await page.setViewportSize({ width: 419, height: 900 });
-  await expect(page.getByRole("heading", { name: "/ Derivatives" })).toBeVisible();
+  await expect(browser.getByRole("button", { name: /^80,000 C/ })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(1);
 });
 

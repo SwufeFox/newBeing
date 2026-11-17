@@ -128,11 +128,11 @@ export interface RecoverPaperIntentInput {
   reason: string;
 }
 
-/** Pending is independent of the capped recent history, including unbound legacy rows. */
+/** Pending includes unbound legacy rows beyond recent history; client IDs break creation-time ties. */
 export function listPendingPaperOrders(): PaperOrder[] {
   return getDatabase().select().from(paperOrders)
     .where(sql`${paperOrders.status} IN ('created', 'submitted', 'unknown')`)
-    .orderBy(asc(paperOrders.createdAt)).all().flatMap((row) => {
+    .orderBy(asc(paperOrders.createdAt), asc(paperOrders.clientOrderId)).all().flatMap((row) => {
       const order = paperOrderFromRow(row);
       return order ? [order] : [];
     });

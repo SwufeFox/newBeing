@@ -10,6 +10,7 @@ import {
   listPendingPaperOrders,
   markPaperIntentSubmitted,
   paperAccountId,
+  paperOrders,
   saveOrderPreview,
 } from "../src/index.js";
 import { sql } from "drizzle-orm";
@@ -76,22 +77,28 @@ describe("query indexes", () => {
     expect(plan.some((detail) => detail.includes("order_previews_symbol_idx"))).toBe(true);
   });
 
-  it("keeps pending orders and preview listings returning seeded rows", () => {
+  it("orders pending intents by time then ID and filters previews", () => {
     const inputs = [
       { clientOrderId: "index-pending-0001", symbol: "BTC/USDT", side: "buy" as const, quantity: 0.1 },
       { clientOrderId: "index-pending-0002", symbol: "ETH/USDT", side: "buy" as const, quantity: 0.2 },
       { clientOrderId: "index-pending-0003", symbol: "BTC/USDT", side: "sell" as const, quantity: 0.05 },
+      { clientOrderId: "index-pending-0004", symbol: "ETH/USDT", side: "sell" as const, quantity: 0.02 },
     ];
     for (const input of inputs) beginPaperIntent(input);
     markPaperIntentSubmitted("index-pending-0002");
+    getDatabase().update(paperOrders).set({
+      createdAt: sql`CASE WHEN ${paperOrders.clientOrderId} = 'index-pending-0003'
+        THEN '2026-01-01T00:00:00.000Z' ELSE '2026-01-02T00:00:00.000Z' END`,
+    }).run();
 
     const pending = listPendingPaperOrders();
     expect(pending.map((order) => order.clientOrderId)).toEqual([
+      "index-pending-0003",
       "index-pending-0001",
       "index-pending-0002",
-      "index-pending-0003",
+      "index-pending-0004",
     ]);
-    expect(pending.map((order) => order.status)).toEqual(["created", "submitted", "created"]);
+    expect(pending.map((order) => order.status)).toEqual(["created", "created", "submitted", "created"]);
 
     saveOrderPreview(previewFixture("index-preview-0001", "BTC/USDT", "2026-01-01T00:00:00.000Z"));
     saveOrderPreview(previewFixture("index-preview-0002", "BTC/USDT", "2026-01-02T00:00:00.000Z"));

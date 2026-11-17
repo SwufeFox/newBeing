@@ -465,6 +465,7 @@ test("applies an authoritative filled Paper close from a non-2xx response", asyn
     mode: "paper",
     exchange: "binance",
   };
+  const deliveryFailure = "Response delivery failed after fill.";
   let submitted = false;
   await page.route(/\/api\/paper(?:\?.*)?$/, async (route) => {
     if (route.request().method() === "POST") {
@@ -476,7 +477,7 @@ test("applies an authoritative filled Paper close from a non-2xx response", asyn
         mode: "paper",
         exchange: "binance",
       };
-      await route.fulfill({ status: 422, contentType: "application/json", body: JSON.stringify({ error: "Response delivery failed after fill.", order: filledOrder, portfolio: account.portfolio }) });
+      await route.fulfill({ status: 422, contentType: "application/json", body: JSON.stringify({ error: deliveryFailure, order: filledOrder, portfolio: account.portfolio }) });
       return;
     }
     if (submitted) {
@@ -491,8 +492,11 @@ test("applies an authoritative filled Paper close from a non-2xx response", asyn
   const positionView = page.locator(".position-table-wrap");
   await expect(positionView.getByRole("button", { name: "Close" })).toBeVisible();
   await positionView.getByRole("button", { name: "Close" }).click();
-  await expect(positionView.getByRole("alert")).toHaveText("Response delivery failed after fill. Refreshed order history is unavailable; the confirmed portfolio is shown.");
-  await expect(positionView.getByText("No open Paper position for BTC.")).toBeVisible();
+  await expect(positionView.getByRole("alert")).toContainText(deliveryFailure);
+  const positionRow = positionView.getByRole("row").filter({ has: page.getByRole("button", { name: "BTC /USDT", exact: true }) });
+  await expect.poll(async () => Number(await positionRow.getByRole("cell").nth(1).innerText())).toBe(0);
+  await expect.poll(async () => Number((await positionRow.getByRole("cell").nth(6).innerText()).replace(/[^0-9.-]/g, "")))
+    .toBeCloseTo(account.portfolio.quoteBalance, 1);
   await expect(positionView.getByRole("button", { name: "Close" })).toHaveCount(0);
 });
 

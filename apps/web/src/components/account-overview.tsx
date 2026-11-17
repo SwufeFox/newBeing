@@ -1,15 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AkDialog } from "@swufefox/ak-ui-react";
 import type { AccountOverview, AccountOverviewWallet } from "@newbeing/application";
-import type { ConnectorMetadata } from "@newbeing/market-data/types";
+import type { ConnectorMetadata, MarketSymbol } from "@newbeing/market-data/types";
 import { ArrowUpRight, LoaderCircle, RefreshCw, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCopy } from "@/lib/i18n";
 import { EXCHANGE_IDS, EXCHANGE_LABELS } from "@/lib/exchanges";
 import { useWorkspaceStore } from "@/store/workspace";
+import { useShallow } from "zustand/react/shallow";
 
 const COPY = {
   en: {
@@ -25,6 +26,7 @@ const COPY = {
     role: { base: "Base asset", quote: "Quote asset", asset: "Asset", settlement: "Collateral" },
     total: "Ledger balance", available: "Available", reserved: "Reserved", asset: "Asset", side: "Side", quantity: "Quantity", entry: "Entry price", margin: "Allocated margin",
     realized: "Realized PnL", fees: "Fees paid", orders: "Recorded orders", snapshot: "Read at", openWallet: "Open wallet", openDerivatives: "Open Derivatives",
+    chooseMarket: "Choose a market for this wallet", marketHint: "Only markets from this wallet’s venue and settlement asset are shown.", marketSearch: "Search wallet markets", marketLoading: "Loading wallet markets…", marketEmpty: "No matching markets. Try another search.", marketFailure: "Wallet markets could not be loaded.", cancel: "Cancel",
     pendingHint: "An unresolved order can make available funds uncertain. Inspect its status before submitting another order.",
     unassigned: "Some interrupted orders have no recorded account owner. Their count is included above; affected availability stays unknown.",
     unitUnknown: "currency unknown", spotTitle: "Public spot market data", supported: "Supported", metadataNote: "This is the supported connection list. Availability depends on the venue and your network; it is not an authenticated account connection.",
@@ -48,6 +50,7 @@ const COPY = {
     role: { base: "基础资产", quote: "计价资产", asset: "资产", settlement: "保证金" },
     total: "账面余额", available: "可用", reserved: "冻结", asset: "资产", side: "方向", quantity: "数量", entry: "入场价格", margin: "已分配保证金",
     realized: "已实现盈亏", fees: "已付手续费", orders: "历史委托数", snapshot: "读取时间", openWallet: "查看钱包", openDerivatives: "进入衍生品",
+    chooseMarket: "选择此钱包的交易市场", marketHint: "仅显示此钱包所属交易所、且计价资产与结算资产一致的市场。", marketSearch: "搜索钱包市场", marketLoading: "正在读取钱包市场…", marketEmpty: "没有匹配的市场，请尝试其他搜索词。", marketFailure: "暂时无法读取钱包市场。", cancel: "取消",
     pendingHint: "待核对委托可能影响可用资金。再次提交前，请先检查原委托的状态。",
     unassigned: "部分中断委托未记录所属账户，已计入上方待核对数量；受影响的可用资金保持未知。",
     unitUnknown: "币种未记录", spotTitle: "公开现货行情", supported: "已支持", metadataNote: "这是已支持的连接列表。当前是否可达取决于交易所和网络，不代表已经连接私人账户。",
@@ -76,9 +79,76 @@ function isOverview(data: unknown): data is AccountOverview {
     && data.wallets.every((wallet: unknown) => typeof wallet === "object" && wallet !== null && "id" in wallet && typeof wallet.id === "string" && "balances" in wallet && Array.isArray(wallet.balances) && "positions" in wallet && Array.isArray(wallet.positions));
 }
 
-function AccountContents({ onOpenWallet }: { onOpenWallet?: ((wallet: AccountOverviewWallet) => void) | undefined }): React.JSX.Element {
+type OpenWallet = (wallet: AccountOverviewWallet, symbol: string | null) => void;
+type WalletMarket = Pick<MarketSymbol, "symbol" | "base" | "quote">;
+
+function WalletMarketChooser({ venue, settlement, onChoose, onCancel }: {
+  venue: string;
+  settlement: string;
+  onChoose: (symbol: string) => void;
+  onCancel: () => void;
+}): React.JSX.Element {
   const copy = useCopy(COPY);
-  const symbol = useWorkspaceStore((state) => state.symbol);
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{ query: string; revision: number; items: WalletMarket[]; source: string; error: boolean } | null>(null);
+  useEffect(() => { input.current?.focus(); }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({ exchange: venue, q: query });
+      void getJson(`/api/markets?${params}`, controller.signal).then((data) => {
+        if (typeof data !== "object" || data === null || !("items" in data) || !Array.isArray(data.items) || !("source" in data) || typeof data.source !== "string") throw new Error("Invalid market search response.");
+        const items = data.items.filter((item: unknown): item is WalletMarket => typeof item === "object" && item !== null
+          && "symbol" in item && typeof item.symbol === "string" && "base" in item && typeof item.base === "string" && "quote" in item && item.quote === settlement
+          && item.symbol.endsWith(`/${settlement}`));
+        if (!controller.signal.aborted) setResult({ query, revision, items, source: data.source, error: false });
+      }).catch(() => {
+        if (!controller.signal.aborted) setResult({ query, revision, items: [], source: "", error: true });
+      });
+    }, 180);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [venue, settlement, query, revision]);
+  const current = result?.query === query && result.revision === revision ? result : null;
+  return <section className="account-wallet-market-chooser" aria-labelledby={`${id}-title`}>
+    <h3 id={`${id}-title`}>{copy.chooseMarket}</h3>
+    <p id={`${id}-hint`}>{copy.marketHint}</p>
+    <label htmlFor={`${id}-search`}>{copy.marketSearch}</label>
+    <input ref={input} id={`${id}-search`} className="nb-input" type="search" value={query} onChange={(event) => { setResult(null); setQuery(event.target.value); }} aria-describedby={`${id}-hint`} />
+    {!current ? <p role="status" className="account-overview-status"><LoaderCircle className="spin" size={14} aria-hidden="true" />{copy.marketLoading}</p>
+      : current.error ? <div role="alert" className="degraded-panel"><p>{copy.marketFailure}</p><Button variant="outline" size="sm" onClick={() => setRevision((value) => value + 1)}>{copy.retry}</Button></div>
+      : <><p role="status">{current.items.length === 0 ? copy.marketEmpty : current.source}</p><div className="account-wallet-market-options">{current.items.map((item) => <Button key={item.symbol} variant="outline" size="sm" onClick={() => onChoose(item.symbol)}>{item.symbol}</Button>)}</div></>}
+    <Button variant="outline" size="sm" onClick={onCancel}>{copy.cancel}</Button>
+  </section>;
+}
+
+function WalletOpenAction({ wallet, onOpenWallet }: { wallet: AccountOverviewWallet; onOpenWallet: OpenWallet }): React.JSX.Element | null {
+  const copy = useCopy(COPY);
+  const [currentSymbol, currentVenue, workspaceReady] = useWorkspaceStore(useShallow((state) => [state.symbol, state.exchange, state.workspaceReady]));
+  const trigger = useRef<HTMLDivElement>(null);
+  const [choosing, setChoosing] = useState(false);
+  const venue = EXCHANGE_IDS.find((id) => id === wallet.venue);
+  const matchesSettlement = (candidate: string | null): boolean => Boolean(candidate && wallet.settlement && candidate.endsWith(`/${wallet.settlement}`));
+  const recordedSymbol = wallet.symbol && (wallet.kind === "legacy-spot" || matchesSettlement(wallet.symbol)) ? wallet.symbol
+    : wallet.positions.find((position) => matchesSettlement(position.symbol))?.symbol ?? null;
+  const symbol = recordedSymbol ?? (workspaceReady && wallet.kind === "shared-spot" && wallet.settlement && currentVenue === venue && currentSymbol.endsWith(`/${wallet.settlement}`) ? currentSymbol : null);
+  if (wallet.kind !== "derivatives" && (!venue || (wallet.kind === "legacy-spot" ? !symbol : !wallet.settlement))) return null;
+  return <div ref={trigger}>
+    <Button variant="outline" size="sm" icon={<ArrowUpRight size={13} aria-hidden="true" />} aria-expanded={choosing} onClick={() => {
+      if (wallet.kind === "derivatives" || symbol) onOpenWallet(wallet, symbol);
+      else setChoosing(true);
+    }}>{wallet.kind === "derivatives" ? copy.openDerivatives : copy.openWallet}</Button>
+    {choosing && venue && wallet.settlement && <WalletMarketChooser venue={venue} settlement={wallet.settlement} onChoose={(selected) => onOpenWallet(wallet, selected)} onCancel={() => {
+      setChoosing(false);
+      trigger.current?.querySelector("button")?.focus();
+    }} />}
+  </div>;
+}
+
+function AccountContents({ onOpenWallet }: { onOpenWallet?: OpenWallet | undefined }): React.JSX.Element {
+  const copy = useCopy(COPY);
   const [revision, setRevision] = useState(0);
   const [account, setAccount] = useState<{ data: AccountOverview | null; error: string | null; loading: boolean }>({ data: null, error: null, loading: true });
   const [connections, setConnections] = useState<{ data: ConnectorMetadata[] | null; error: boolean }>({ data: null, error: false });
@@ -131,8 +201,6 @@ function AccountContents({ onOpenWallet }: { onOpenWallet?: ((wallet: AccountOve
             {data.wallets.map((wallet) => {
               const venue = EXCHANGE_IDS.find((id) => id === wallet.venue);
               const venueName = venue ? EXCHANGE_LABELS[venue] : wallet.venue === "deribit" ? "Deribit" : copy.unknownIdentity;
-              const knownSpot = venue !== undefined && (wallet.kind === "legacy-spot" ? wallet.symbol !== null : wallet.positions.some((position) => position.symbol !== null) || Boolean(wallet.settlement && symbol.endsWith(`/${wallet.settlement}`)));
-              const canOpen = wallet.kind === "derivatives" || knownSpot;
               return (
                 <details key={wallet.id} className="account-wallet" open={wallet.positions.length > 0 || wallet.pendingOrderCount > 0 || data.wallets.length <= 2}>
                   <summary className="account-wallet-heading"><span><strong>{venueName}{wallet.symbol ? ` · ${wallet.symbol}` : ""}</strong><small>{copy.kind[wallet.kind]}{wallet.settlement ? ` · ${wallet.settlement}` : ""}</small></span><span className="account-wallet-count">{wallet.positions.length} {copy.positions}</span></summary>
@@ -144,7 +212,7 @@ function AccountContents({ onOpenWallet }: { onOpenWallet?: ((wallet: AccountOve
                     </table></div>
                     {wallet.positions.length > 0 && <div className="account-position-list">{wallet.positions.map((position, index) => <div key={position.instrumentId ?? position.symbol ?? index} className="account-position"><strong>{position.symbol ?? position.instrumentId ?? copy.unknownIdentity}</strong><span>{copy.direction[position.side]} · {position.quantity}</span><small>{copy.entry}: {position.entryPrice ?? "—"}{position.margin !== null ? ` · ${copy.margin}: ${position.margin}` : ""}</small></div>)}</div>}
                     <dl className="account-wallet-facts"><div><dt>{copy.realized}</dt><dd>{wallet.realizedPnl ?? "—"} {wallet.realizedPnl !== null ? wallet.settlement ?? copy.unitUnknown : ""}</dd></div><div><dt>{copy.fees}</dt><dd>{wallet.feesPaid ?? "—"} {wallet.feesPaid !== null ? wallet.settlement ?? copy.unitUnknown : ""}</dd></div><div><dt>{copy.orders}</dt><dd>{wallet.orderCount}</dd></div></dl>
-                    {onOpenWallet && canOpen && <Button variant="outline" size="sm" icon={<ArrowUpRight size={13} aria-hidden="true" />} onClick={() => onOpenWallet(wallet)}>{wallet.kind === "derivatives" ? copy.openDerivatives : copy.openWallet}</Button>}
+                    {onOpenWallet && <WalletOpenAction wallet={wallet} onOpenWallet={onOpenWallet} />}
                   </div>
                 </details>
               );
@@ -169,7 +237,7 @@ function AccountContents({ onOpenWallet }: { onOpenWallet?: ((wallet: AccountOve
 export function AccountOverviewDialog({ open, onOpenChange, onOpenWallet, onReturnToMarkets }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onOpenWallet?: (wallet: AccountOverviewWallet) => void;
+  onOpenWallet?: OpenWallet;
   onReturnToMarkets?: () => void;
 }): React.JSX.Element {
   const copy = useCopy(COPY);

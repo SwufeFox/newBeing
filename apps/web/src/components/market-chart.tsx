@@ -832,7 +832,8 @@ export const MarketChart = memo(function MarketChart({ backtest, replayBars, onR
     markersRef.current.setMarkers(markers);
   }, [backtest, replayMode]);
 
-  const effectiveStream: StreamState = source === null ? "connecting" : !nativeStream && stream !== "unavailable" ? "polling" : stream;
+  const sourceUnavailable = source === null && error !== null && !loading;
+  const effectiveStream: StreamState = source === null ? sourceUnavailable ? "unavailable" : "connecting" : !nativeStream && stream !== "unavailable" ? "polling" : stream;
   const streamLabel = replayMode
     ? copy.streamReplay
     : fixtureSource ? copy.streamFixture
@@ -980,7 +981,7 @@ export const MarketChart = memo(function MarketChart({ backtest, replayBars, onR
         )}
       </div>
       <div className="chart-footer">
-        <span>{!replayMode && cacheInfo.fallback
+        <span>{sourceUnavailable ? copy.candlesUnavailable : !replayMode && cacheInfo.fallback
           ? <><AlertTriangle size={11} /> {copy.localCache(cacheInfo.cachedAt ? new Date(cacheInfo.cachedAt).toLocaleString() : copy.timeUnavailable)}</>
           : replayMode ? copy.futureNotLoaded : fixtureSource ? `UTC · ${copy.streamFixture}` : gapCount > 0 ? <><AlertTriangle size={11} /> {copy.gapsDetected(gapCount)}</> : source === null ? copy.sourcePending : source.endsWith(" via CCXT") ? copy.publicSpot(venueLabel) : `UTC · ${source}`}</span>
         <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer">Charts by TradingView · Lightweight Charts™</a>

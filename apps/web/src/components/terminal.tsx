@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, useTransition } from "react";
 import {
   Activity,
   ChevronDown,
@@ -72,6 +72,8 @@ interface ShellCopy {
   paperOnly: string;
   executionAria: (name: string) => string;
   loading: string;
+  openingDerivatives: string;
+  leavingReplayForDerivatives: string;
   marketAria: (name: string) => string;
   settings: string;
   shortcuts: string;
@@ -97,6 +99,8 @@ const SHELL_COPY: CopyTable<ShellCopy> = {
     paperOnly: "PAPER ONLY",
     executionAria: (name) => `Execution mode: paper-only. Live trading disabled. Active workspace: ${name}.`,
     loading: "Loading local workspace…",
+    openingDerivatives: "Opening Derivatives…",
+    leavingReplayForDerivatives: "Opening Derivatives… Replay is paused; your session is kept.",
     marketAria: (name) => `${name} market workspace`,
     settings: "Workstation settings",
     shortcuts: "Terminal shortcuts [?]",
@@ -120,6 +124,8 @@ const SHELL_COPY: CopyTable<ShellCopy> = {
     paperOnly: "仅模拟盘",
     executionAria: (name) => `执行模式：仅模拟盘。实盘交易已禁用。当前工作区：${name}。`,
     loading: "正在加载本地工作区…",
+    openingDerivatives: "正在进入衍生品…",
+    leavingReplayForDerivatives: "正在进入衍生品… 回放已暂停，会话已保留。",
     marketAria: (name) => `${name}行情工作区`,
     settings: "工作台设置",
     shortcuts: "终端快捷键 [?]",
@@ -1196,6 +1202,8 @@ const RailStrategyRoster = memo(RailStrategyRosterContent);
  *  source for everything else; the URL only decides which view is on screen. */
 export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: WorkspaceId; routeRunId?: string }): React.JSX.Element {
   const router = useRouter();
+  const [derivativesPending, startWorkbenchTransition] = useTransition();
+  const [leavingReplayForDerivatives, setLeavingReplayForDerivatives] = useState(false);
   const replayConfirmed = useWorkspaceStore((state) => state.replayConfirmedJson === replayIdentity(state));
   const replaySyncError = useWorkspaceStore((state) => state.replaySyncError);
   const retryReplaySync = useWorkspaceStore((state) => state.retryReplaySync);
@@ -1261,10 +1269,17 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
 
   const navigateWorkbench = useCallback((view: WorkbenchView): void => {
     if (view === "derivatives") {
-      if (useWorkspaceStore.getState().activeWorkspace === "replay") setPage("terminal");
-      router.push("/derivatives");
+      if (derivativesPending) return;
+      const leavingReplay = useWorkspaceStore.getState().activeWorkspace === "replay";
+      const replaceBridge = leavingReplay && window.location.pathname !== WORKSPACE_PATH.terminal;
+      setLeavingReplayForDerivatives(leavingReplay);
+      startWorkbenchTransition(() => {
+        if (leavingReplay) setPage("terminal");
+        if (replaceBridge) router.replace("/derivatives");
+        else router.push("/derivatives");
+      });
     } else setPage(view);
-  }, [router, setPage]);
+  }, [derivativesPending, router, setPage]);
 
   /* A pasted link or the back button names the view; the shell follows it. The
      URL is already correct here, so this never pushes again.
@@ -1962,6 +1977,13 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
               </div>
             </div>
           </header>
+
+      {derivativesPending && (
+        <div role="status" className="workspace-transition-status">
+          <LoaderCircle className="spin" size={14} aria-hidden="true" />
+          <span>{leavingReplayForDerivatives ? shell.leavingReplayForDerivatives : shell.openingDerivatives}</span>
+        </div>
+      )}
 
       {workspace === "replay" && !replayConfirmed && (
         <div className="degraded-banner px-3 py-1.5 border-b text-xs font-mono flex items-center justify-between z-20 backdrop-blur-md">

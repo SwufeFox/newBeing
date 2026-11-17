@@ -26,7 +26,7 @@ export function AccountAccess({ onOpenMarkets }: { onOpenMarkets?: () => void })
     if (onOpenMarkets) onOpenMarkets();
     else router.push(WORKSPACE_PATH.terminal);
   };
-  const openWallet = (wallet: AccountOverviewWallet): void => {
+  const openWallet = (wallet: AccountOverviewWallet, symbol: string | null): void => {
     if (wallet.kind === "derivatives") {
       setOpen(false);
       router.push("/derivatives");
@@ -34,8 +34,6 @@ export function AccountAccess({ onOpenMarkets }: { onOpenMarkets?: () => void })
     }
     const exchange = EXCHANGE_IDS.find((id) => id === wallet.venue);
     const store = useWorkspaceStore.getState();
-    const symbol = wallet.symbol ?? wallet.positions.find((position) => position.symbol)?.symbol
-      ?? (wallet.settlement && store.symbol.endsWith(`/${wallet.settlement}`) ? store.symbol : null);
     if (!exchange || !symbol) return;
     const mode = wallet.kind === "shared-spot" ? "shared-spot" : "legacy";
     setOpen(false);

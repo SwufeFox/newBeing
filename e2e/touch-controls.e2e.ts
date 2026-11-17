@@ -77,3 +77,23 @@ test("Research dock tabs keep full labels at tablet width", async ({ page }) => 
   const tabLabels = page.locator(".dock-tabs [role=tab] > span");
   await expect.poll(() => tabLabels.evaluateAll((labels) => labels.every((label) => label.clientWidth > 0 && label.scrollWidth <= label.clientWidth))).toBe(true);
 });
+
+test("phone dialog close targets stay tappable and return focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installApiMocks(page);
+  await page.goto("/");
+
+  const settings = page.getByRole("button", { name: "Workstation settings", exact: true });
+  await settings.click();
+  const dialog = page.getByRole("dialog", { name: /workstation settings/i });
+  const close = dialog.getByRole("button", { name: "Close dialog", exact: true });
+  await expect(close).toBeInViewport();
+  await expect.poll(() => close.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    return Math.min(bounds.width, bounds.height);
+  })).toBeGreaterThanOrEqual(44);
+
+  await close.click();
+  await expect(dialog).toBeHidden();
+  await expect(settings).toBeFocused();
+});
