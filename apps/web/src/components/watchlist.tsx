@@ -1,13 +1,14 @@
 "use client";
 
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { BookmarkCheck, Check, LoaderCircle, Plus, Trash2, WifiOff, X } from "lucide-react";
+import { BookmarkCheck, Check, Download, LoaderCircle, Plus, Trash2, WifiOff, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useWorkspaceStore } from "@/store/workspace";
 import type { MarketSummary } from "@newbeing/market-data/types";
 import { EXCHANGE_LABELS, EXCHANGE_QUOTE } from "@/lib/exchanges";
-import { AkTag, AkCorner, AkInput } from "@swufefox/ak-ui-react";
+import { AkTag } from "@swufefox/ak-ui-react";
 import { Decoded } from "@/components/decoded";
+import { WatchlistExportDialog } from "@/components/watchlist-export-dialog";
 import { translate, useCopy, type CopyTable } from "@/lib/i18n";
 import { formatQuotePrice } from "@/lib/price-format";
 
@@ -46,6 +47,10 @@ interface WatchlistCopy {
   alreadyListed: (symbol: string) => string;
   quotesUnavailable: (exchange: string) => string;
   refreshFailed: string;
+  exportWatchlist: string;
+  exportHint: string;
+  exportDisabledEmpty: string;
+  exportDisabledReplay: string;
 }
 
 const WATCHLIST_COPY: CopyTable<WatchlistCopy> = {
@@ -70,6 +75,10 @@ const WATCHLIST_COPY: CopyTable<WatchlistCopy> = {
     alreadyListed: (symbol) => `${symbol} is already in the list.`,
     quotesUnavailable: (exchange) => `${exchange} watchlist quotes are unavailable.`,
     refreshFailed: "Could not refresh watchlist quotes.",
+    exportWatchlist: "Export for OpenMarket",
+    exportHint: "Preview, copy or download a TradingView .txt watchlist for OpenMarket.",
+    exportDisabledEmpty: "Add at least one symbol to export.",
+    exportDisabledReplay: "Export is unavailable while Replay is active.",
   },
   zh: {
     panelTitle: "自选 · 使用 [ 和 ] 切换标的",
@@ -92,6 +101,10 @@ const WATCHLIST_COPY: CopyTable<WatchlistCopy> = {
     alreadyListed: (symbol) => `${symbol} 已在自选列表中。`,
     quotesUnavailable: (exchange) => `${exchange} 自选报价不可用。`,
     refreshFailed: "无法刷新自选报价。",
+    exportWatchlist: "导出至 OpenMarket",
+    exportHint: "预览、复制或下载适用于 OpenMarket 的 TradingView .txt 自选列表。",
+    exportDisabledEmpty: "请先添加至少一个标的再导出。",
+    exportDisabledReplay: "回放期间不可导出自选列表。",
   },
 };
 
@@ -116,6 +129,18 @@ export const Watchlist = memo(function Watchlist({ disabled = false, selectedSum
   const [addError, setAddError] = useState<string | null>(null);
   const [addOk, setAddOk] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const addToggleRef = useRef<HTMLButtonElement | null>(null);
+
+  // ── export ───────────────────────────────────────────────────────────────
+  const [exportOpen, setExportOpen] = useState(false);
+  const canExport = !disabled && watchlist.length > 0;
+  const effectiveExportOpen = exportOpen && canExport;
+
+  useEffect(() => {
+    if (!canExport && exportOpen) {
+      setExportOpen(false);
+    }
+  }, [canExport, exportOpen]);
 
   // ── reorder ──────────────────────────────────────────────────────────────
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -272,6 +297,7 @@ export const Watchlist = memo(function Watchlist({ disabled = false, selectedSum
         <div className="watchlist-head-actions flex items-center gap-1.5">
           <span className="count-label text-[10px] font-mono px-1.5 py-0.5 bg-[var(--ak-surface-sunken-2)] border border-[var(--ak-border-subtle)] text-[var(--ak-text-secondary)] font-bold">{watchlist.length}</span>
           <button
+            ref={addToggleRef}
             type="button"
             className="watchlist-add-toggle transition-transform active:scale-95"
             aria-label={adding ? copy.cancelAdd : copy.add}
@@ -303,6 +329,15 @@ export const Watchlist = memo(function Watchlist({ disabled = false, selectedSum
             data-slot="ak-input"
             value={draft}
             onChange={(event) => { setDraft(event.target.value); setAddError(null); }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              event.preventDefault();
+              event.stopPropagation();
+              setAdding(false);
+              setDraft("");
+              setAddError(null);
+              addToggleRef.current?.focus();
+            }}
             placeholder={copy.placeholder(EXCHANGE_QUOTE[exchange])}
             aria-label={copy.symbolLabel}
             spellCheck={false}
@@ -424,6 +459,35 @@ export const Watchlist = memo(function Watchlist({ disabled = false, selectedSum
           </div>
         )}
       </div>
+      <div className="watchlist-footer">
+        <button
+          type="button"
+          className="watchlist-export-trigger"
+          aria-haspopup="dialog"
+          aria-expanded={effectiveExportOpen}
+          disabled={!canExport}
+          onClick={() => setExportOpen(true)}
+          title={
+            disabled
+              ? copy.exportDisabledReplay
+              : watchlist.length === 0
+                ? copy.exportDisabledEmpty
+                : copy.exportHint
+          }
+        >
+          <span className="watchlist-export-trigger-main">
+            <Download size={13} className="watchlist-export-trigger-icon" aria-hidden="true" />
+            <span className="watchlist-export-trigger-label">{copy.exportWatchlist}</span>
+          </span>
+          <span className="watchlist-export-format" aria-hidden="true">.TXT</span>
+        </button>
+      </div>
+      <WatchlistExportDialog
+        open={effectiveExportOpen}
+        onOpenChange={setExportOpen}
+        exchange={exchange}
+        watchlist={watchlist}
+      />
     </section>
   );
 });
