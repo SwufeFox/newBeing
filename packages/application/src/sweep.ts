@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ENGINE_VERSION, runBacktest, type BacktestConfig, type BacktestResult, type BacktestSweepResult, type Candle, type ExchangeId, type StrategyParameters, type Timeframe } from "@newbeing/core";
 import { fetchCompletedCandlesRange, fetchLatestCompletedCandles, findCandleGaps, getExchangeAdapter, type ExchangeAdapter } from "@newbeing/market-data";
-import { canonicalJson, getExperiment, getSavedSweep, getWorkspaceState, identifyDataset, loadDatasetSnapshot, researchSweepRunSegments, saveDatasetSnapshot, saveResearchResults, validateResearchSweep } from "@newbeing/storage";
+import { getExperiment, getSavedSweep, getWorkspaceState, loadDatasetSnapshot, researchSweepRunSegments, saveDatasetSnapshot, saveResearchResults, validateResearchSweep, type DatasetInput } from "@newbeing/storage";
 import { assertResearchAvailable, assertSameOutcome, originalResearchInput, outcomeIdentity, reproductionFor, ResearchError, resolveResearchStrategy, type OriginalResearchInput } from "./research-inputs.js";
 import { sweepCartesian } from "./sweep-values.js";
 export { SWEEP_MAX_RUNS, sweepValues, sweepCartesian } from "./sweep-values.js";
@@ -27,6 +27,18 @@ export interface SweepRequest {
 }
 export type SweepResult = BacktestSweepResult;
 export type SweepRun = BacktestSweepResult["runs"][number];
+
+type SweepSegment = { candles: readonly Candle[]; datasetId: string };
+
+function saveSweepSegment(input: DatasetInput, segments: Map<string, SweepSegment>, start: number, end: number): SweepSegment {
+  const key = `${start}:${end}`;
+  const existing = segments.get(key);
+  if (existing) return existing;
+  const candles = input.candles.slice(start, end);
+  const segment = { candles, datasetId: saveDatasetSnapshot({ ...input, candles }) };
+  segments.set(key, segment);
+  return segment;
+}
 
 /** One verified snapshot, bounded enumeration, atomic publication of all runs. */
 export async function runBacktestSweep(request: SweepRequest, dependencies: { now?: () => number; marketAdapter?: ExchangeAdapter } = {}): Promise<SweepResult> {
@@ -60,32 +72,21 @@ export async function runBacktestSweep(request: SweepRequest, dependencies: { no
     if (gaps.length > 0) throw new Error(`Walk-forward requires contiguous candles; found ${gaps.length} missing interval(s).`);
   }
   const input = { exchange, symbol: request.symbol, timeframe: request.timeframe, candles };
-  const datasetId = identifyDataset(input).datasetId;
   const n = candles.length;
   const boundaries = { train50: Math.floor(0.5 * n), train60: Math.floor(0.6 * n), train70: Math.floor(0.7 * n), train80: Math.floor(0.8 * n), total: n };
   if (request.mode === "walk-forward" && (boundaries.train50 < 2 || boundaries.train60 - boundaries.train50 < 2 || boundaries.train70 - boundaries.train60 < 2 || boundaries.train80 - boundaries.train70 < 2 || n - boundaries.train80 < 2)) {
     throw new Error("Walk-forward requires at least two candles in every training, validation and final-test segment.");
   }
-  saveDatasetSnapshot(input);
+  const datasetId = request.datasetId ?? saveDatasetSnapshot(input);
   const reproduction = reproductionFor(datasetId);
   const storedResults: BacktestResult[] = [];
   const segments: Array<{ start: number; end: number }> = [];
-  const segmentDatasetIds = new Map<string, string>();
+  const fullSegment = { candles, datasetId };
+  const segmentInputs = new Map<string, SweepSegment>();
   const execute = (start: number, end: number, value: number): BacktestResult => {
     if (end - start < 2) throw new Error("Every sweep segment requires at least two usable candles.");
-    const segmentCandles = candles.slice(start, end);
-    const segmentInput = { exchange, symbol: request.symbol, timeframe: request.timeframe, candles: segmentCandles };
-    let segmentDatasetId = datasetId;
-    if (request.mode === "walk-forward") {
-      const key = `${start}:${end}`;
-      const existing = segmentDatasetIds.get(key);
-      if (existing) segmentDatasetId = existing;
-      else {
-        segmentDatasetId = saveDatasetSnapshot(segmentInput);
-        segmentDatasetIds.set(key, segmentDatasetId);
-      }
-    }
-    const run = runBacktest({ ...input, candles: segmentCandles, datasetId: segmentDatasetId, strategy, parameters: { ...parameters, [request.parameter]: value }, config: request.config, resultId: randomUUID() });
+    const segment = request.mode === "walk-forward" ? saveSweepSegment(input, segmentInputs, start, end) : fullSegment;
+    const run = runBacktest({ ...input, ...segment, strategy, parameters: { ...parameters, [request.parameter]: value }, config: request.config, resultId: randomUUID() });
     storedResults.push(run);
     segments.push({ start, end });
     return run;
@@ -200,21 +201,21 @@ export function rerunBacktestSweep(id: string): SweepResult {
   try { validateResearchSweep(originals, saved, true); }
   catch { throw new ResearchError("Saved sweep bindings mismatch.", 422); }
   if (!Object.hasOwn(strategy.defaults, saved.parameter) || typeof strategy.defaults[saved.parameter] !== "number") throw new ResearchError("Saved sweep parameter is incompatible.", 409);
-  if (saved.values.length < 1 || saved.values.length > 40 || saved.values.some((value) => !Number.isFinite(value))) throw new ResearchError("Saved sweep values are invalid.", 422);
+  // Validation above binds every v2 hash to the original full output.
+  const hasSavedOutcomes = saved.outcomeVersion === 2;
+  const runs: SweepRun[] = [];
   if (saved.walkForward) {
     const wf = saved.walkForward;
     const segments = researchSweepRunSegments(saved);
-    if (saved.runs.length < segments.size || saved.bars !== snapshot.candles.length || wf.boundaries.total !== snapshot.candles.length || saved.runs.some((run) => !segments.has(run.resultId))) throw new ResearchError("Saved walk-forward bindings mismatch.", 422);
-    const idMap = new Map<string, BacktestResult>();
+    const resultIds = new Map<string, string>();
     const segmentInputs = new Map<string, OriginalResearchInput>();
-    const legacySegmentDatasetIds = new Map<string, string>();
+    const legacySegmentInputs = new Map<string, SweepSegment>();
     const results = saved.runs.map((run, index) => {
       const original = originals[index]!;
-      const segment = run.segment ?? segments.get(run.resultId);
-      if (!segment || run.value !== original.parameters[saved.parameter] || canonicalJson(run.metrics) !== canonicalJson(original.metrics)) throw new ResearchError("Saved walk-forward bindings mismatch.", 422);
-      if (saved.outcomeVersion === 2 && run.outcomeId !== outcomeIdentity(original)) throw new ResearchError("Saved walk-forward outcome mismatch.", 422);
+      const segment = segments.get(run.resultId);
+      if (!segment) throw new ResearchError("Saved walk-forward bindings mismatch.", 422);
       let segmentCandles: typeof snapshot.candles;
-      let segmentDatasetId = original.datasetId;
+      let segmentDatasetId: string;
       if (run.segment) {
         const cached = segmentInputs.get(run.segment.datasetId);
         let segmentInput = cached;
@@ -227,47 +228,45 @@ export function rerunBacktestSweep(id: string): SweepResult {
         segmentCandles = segmentInput.snapshot.candles;
         segmentDatasetId = run.segment.datasetId;
       } else {
-        segmentCandles = snapshot.candles.slice(segment.start, segment.end);
-        const key = `${segment.start}:${segment.end}`;
-        const existing = legacySegmentDatasetIds.get(key);
-        if (existing) segmentDatasetId = existing;
-        else {
-          segmentDatasetId = saveDatasetSnapshot({ exchange: snapshot.exchange, symbol: snapshot.symbol, timeframe: snapshot.timeframe, candles: segmentCandles });
-          legacySegmentDatasetIds.set(key, segmentDatasetId);
-        }
+        const segmentInput = saveSweepSegment(snapshot, legacySegmentInputs, segment.start, segment.end);
+        segmentCandles = segmentInput.candles;
+        segmentDatasetId = segmentInput.datasetId;
       }
       const result = runBacktest({ candles: segmentCandles, exchange: snapshot.exchange, symbol: snapshot.symbol, timeframe: snapshot.timeframe, datasetId: original.datasetId, strategy, parameters: { ...saved.parameters, [saved.parameter]: run.value }, config: saved.config, resultId: randomUUID() });
-      assertSameOutcome(original, result);
+      const outcomeId = assertSameOutcome(hasSavedOutcomes ? run.outcomeId : original, result);
       result.datasetId = segmentDatasetId;
-      result.reproduction = { ...(run.segment?.reproduction ?? { ...reproduction, snapshotId: segmentDatasetId }) };
+      result.reproduction = run.segment ? { ...run.segment.reproduction } : { ...reproduction, snapshotId: segmentDatasetId };
       result.rerunOf = original.resultId;
-      idMap.set(run.resultId, result);
+      resultIds.set(run.resultId, result.resultId);
+      runs.push({
+        value: run.value,
+        resultId: result.resultId,
+        outcomeId: segmentDatasetId === original.datasetId ? outcomeId : outcomeIdentity(result),
+        metrics: result.metrics,
+        segment: { start: segment.start, end: segment.end, datasetId: result.datasetId, reproduction: result.reproduction },
+      });
       return result;
     });
-    const mapped = (oldId: string) => idMap.get(oldId)!;
     const report = {
       ...wf,
-      folds: wf.folds.map((fold) => ({ ...fold, trainingResultId: mapped(fold.trainingResultId).resultId, validationResultId: mapped(fold.validationResultId).resultId })),
-      finalTrainingResultId: mapped(wf.finalTrainingResultId).resultId,
-      finalTestResultId: mapped(wf.finalTestResultId).resultId,
+      folds: wf.folds.map((fold) => ({ ...fold, trainingResultId: resultIds.get(fold.trainingResultId)!, validationResultId: resultIds.get(fold.validationResultId)! })),
+      finalTrainingResultId: resultIds.get(wf.finalTrainingResultId)!,
+      finalTestResultId: resultIds.get(wf.finalTestResultId)!,
     };
-    const sweep: SweepResult = { ...saved, walkForward: report, outcomeVersion: 2, sweepId: randomUUID(), createdAt: new Date().toISOString(), reproduction, rerunOf: id, runs: results.map((result, index) => ({ value: result.parameters[saved.parameter] as number, resultId: result.resultId, outcomeId: outcomeIdentity(result), metrics: result.metrics, segment: { start: saved.runs[index]!.segment?.start ?? segments.get(saved.runs[index]!.resultId)!.start, end: saved.runs[index]!.segment?.end ?? segments.get(saved.runs[index]!.resultId)!.end, datasetId: result.datasetId, reproduction: result.reproduction! } })) };
+    const sweep: SweepResult = { ...saved, walkForward: report, outcomeVersion: 2, sweepId: randomUUID(), createdAt: new Date().toISOString(), reproduction, rerunOf: id, runs };
     saveResearchResults(results, sweep);
     return sweep;
   }
-  if (saved.runs.length !== saved.values.length || saved.bars !== snapshot.candles.length) throw new ResearchError("Saved sweep bindings mismatch.", 422);
-  const results: BacktestResult[] = saved.values.map((value, index) => {
-    const result = runBacktest({ candles: snapshot.candles, exchange: snapshot.exchange, symbol: snapshot.symbol, timeframe: snapshot.timeframe, datasetId: saved.datasetId, strategy, parameters: { ...saved.parameters, [saved.parameter]: value }, config: saved.config, resultId: randomUUID() });
-    const run = saved.runs[index]!;
+  const results = saved.runs.map((run, index) => {
     const original = originals[index]!;
-    if (run.value !== value || canonicalJson(run.metrics) !== canonicalJson(original.metrics)) throw new ResearchError("Saved sweep bindings mismatch.", 422);
-    if (saved.outcomeVersion === 2 && run.outcomeId !== outcomeIdentity(original)) throw new ResearchError("Saved sweep outcome mismatch.", 422);
-    assertSameOutcome(original, result);
+    const result = runBacktest({ candles: snapshot.candles, exchange: snapshot.exchange, symbol: snapshot.symbol, timeframe: snapshot.timeframe, datasetId: saved.datasetId, strategy, parameters: { ...saved.parameters, [saved.parameter]: run.value }, config: saved.config, resultId: randomUUID() });
+    const outcomeId = assertSameOutcome(hasSavedOutcomes ? run.outcomeId : original, result);
     result.reproduction = { ...reproduction };
     result.rerunOf = original.resultId;
+    runs.push({ value: run.value, resultId: result.resultId, outcomeId, metrics: result.metrics });
     return result;
   });
-  const sweep: SweepResult = { ...saved, outcomeVersion: 2, sweepId: randomUUID(), createdAt: new Date().toISOString(), reproduction, rerunOf: id, runs: results.map((result, index) => ({ value: saved.values[index]!, resultId: result.resultId, outcomeId: outcomeIdentity(result), metrics: result.metrics })) };
+  const sweep: SweepResult = { ...saved, outcomeVersion: 2, sweepId: randomUUID(), createdAt: new Date().toISOString(), reproduction, rerunOf: id, runs };
   saveResearchResults(results, sweep);
   return sweep;
 }

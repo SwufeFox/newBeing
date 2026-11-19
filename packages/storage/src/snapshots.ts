@@ -27,10 +27,13 @@ export function datasetSnapshotPath(datasetId: string): string {
   if (!/^sha256:[a-f0-9]{64}$/.test(datasetId)) throw new Error("Invalid snapshot ID.");
   return path.join(snapshotDirectory(), `${datasetId.slice(7)}.json`);
 }
-function verifyFile(datasetId: string): ReturnType<typeof identifyDataset> {
-  const filename = datasetSnapshotPath(datasetId);
+function readSnapshotBytes(filename: string): string {
   if (statSync(filename).size > 2_000_000) throw new Error("Snapshot exceeds the file size limit.");
-  const bytes = readFileSync(filename, "utf8");
+  return readFileSync(filename, "utf8");
+}
+
+function verifyFile(datasetId: string): ReturnType<typeof identifyDataset> {
+  const bytes = readSnapshotBytes(datasetSnapshotPath(datasetId));
   const payload = JSON.parse(bytes) as DatasetPayload;
   if (payload.format !== "newbeing-candles-v1") throw new Error("Unsupported snapshot format.");
   const identified = identifyDataset(payload);
@@ -70,8 +73,10 @@ export function saveDatasetSnapshot(input: DatasetInput, onStage?: (stage: Snaps
     syncDirectory();
     onStage?.("file-published");
   }
-  const verified = verifyFile(snapshot.datasetId);
-  publishMetadata(verified);
+  // The input is already validated and hashed. Exact bytes also verify a
+  // concurrently published file without parsing and hashing the candles again.
+  if (readSnapshotBytes(filename) !== snapshot.bytes) throw new Error("Snapshot integrity check failed.");
+  publishMetadata(snapshot);
   onStage?.("metadata-published");
   return snapshot.datasetId;
 }

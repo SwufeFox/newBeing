@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { desc, eq } from "drizzle-orm";
-import type { BacktestResult, BacktestSweepResult, WorkspaceState } from "@newbeing/core";
+import type { BacktestResult, BacktestSweepResult, Candle, WorkspaceState } from "@newbeing/core";
 import { getDatabase } from "./db.js";
 import { experiments, savedEvaluations, savedSweeps, workspaceStates } from "./schema.js";
 import { canonicalJson, loadDatasetSnapshot } from "./snapshots.js";
@@ -38,6 +38,15 @@ export function researchSweepRunSegments(sweep: BacktestSweepResult): Map<string
   return segments;
 }
 
+function matchesCandleRange(parent: readonly Candle[], segment: readonly Candle[], start: number, end: number): boolean {
+  return segment.length === end - start && segment.every((candle, index) => {
+    const expected = parent[start + index]!;
+    return candle.timestamp === expected.timestamp && candle.open === expected.open &&
+      candle.high === expected.high && candle.low === expected.low &&
+      candle.close === expected.close && candle.volume === expected.volume;
+  });
+}
+
 /** Legacy input-only outcome IDs are accepted only when reading originals for comparison. */
 export function validateResearchSweep(results: readonly BacktestResult[], sweep: BacktestSweepResult, allowLegacy = false): void {
   const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
@@ -64,7 +73,8 @@ export function validateResearchSweep(results: readonly BacktestResult[], sweep:
         const segmentKey = `${run.segment.datasetId}:${run.segment.start}:${run.segment.end}`;
         if (!validatedSegments.has(segmentKey)) {
           const segmentSnapshot = loadDatasetSnapshot(run.segment.datasetId);
-          if (segmentSnapshot.exchange !== sweep.exchange || segmentSnapshot.symbol !== sweep.symbol || segmentSnapshot.timeframe !== sweep.timeframe || !same(segmentSnapshot.candles, snapshot.candles.slice(run.segment.start, run.segment.end))) fail();
+          if (segmentSnapshot.exchange !== sweep.exchange || segmentSnapshot.symbol !== sweep.symbol || segmentSnapshot.timeframe !== sweep.timeframe ||
+              !matchesCandleRange(snapshot.candles, segmentSnapshot.candles, run.segment.start, run.segment.end)) fail();
           validatedSegments.add(segmentKey);
         }
       } else if (!allowLegacy || result.datasetId !== sweep.datasetId) fail();
@@ -73,7 +83,8 @@ export function validateResearchSweep(results: readonly BacktestResult[], sweep:
         result.datasetId !== (sweep.walkForward ? run.segment?.datasetId ?? sweep.datasetId : sweep.datasetId) || result.exchange !== sweep.exchange || result.symbol !== sweep.symbol || result.timeframe !== sweep.timeframe ||
         result.strategyId !== sweep.strategyId || result.strategyVersion !== sweep.strategyVersion || result.engineVersion !== sweep.engineVersion ||
         !same(result.parameters, { ...sweep.parameters, [sweep.parameter]: value }) || !same(result.assumptions, sweep.config) ||
-        !same(result.metrics, run.metrics) || !same(result.reproduction, sweep.walkForward ? run.segment?.reproduction ?? sweep.reproduction : sweep.reproduction) ||
+        !same(result.metrics, run.metrics) || !result.reproduction ||
+        !same(result.reproduction, sweep.walkForward ? run.segment?.reproduction ?? sweep.reproduction : sweep.reproduction) ||
 
         (sweep.outcomeVersion === 2 && run.outcomeId !== outcomeIdentity(result))) fail();
   });
@@ -171,7 +182,7 @@ export function listSavedEvaluations(limit = 20): SavedEvaluationRecord[] {
   return getDatabase().select().from(savedEvaluations).orderBy(desc(savedEvaluations.createdAt)).limit(Math.max(1, Math.min(100, limit))).all();
 }
 
-export function saveResearchResults(results: readonly BacktestResult[], sweep?: BacktestSweepResult, open?: { expected: ReturnType<typeof getWorkspaceState>; state: WorkspaceState }, evaluation?: { evaluationId: string; request: string; report: string; createdAt: number }): void {
+function validateResultSnapshots(results: readonly BacktestResult[]): void {
   const verifiedSnapshots = new Map<string, { exchange: string; symbol: string; timeframe: string }>();
   for (const result of results) {
     if (!result.reproduction || result.reproduction.snapshotId !== result.datasetId) throw new Error("Research result requires its original snapshot.");
@@ -183,7 +194,11 @@ export function saveResearchResults(results: readonly BacktestResult[], sweep?: 
     }
     if (identity.exchange !== result.exchange || identity.symbol !== result.symbol || identity.timeframe !== result.timeframe) throw new Error("Research snapshot identity mismatch.");
   }
+}
+
+export function saveResearchResults(results: readonly BacktestResult[], sweep?: BacktestSweepResult, open?: { expected: ReturnType<typeof getWorkspaceState>; state: WorkspaceState }, evaluation?: { evaluationId: string; request: string; report: string; createdAt: number }): void {
   if (sweep) validateResearchSweep(results, sweep);
+  else validateResultSnapshots(results);
   getDatabase().transaction((tx) => {
     const current = getWorkspaceState();
     if (current.state.activeWorkspace === "replay") throw new Error("Research publication is disabled during Replay.");

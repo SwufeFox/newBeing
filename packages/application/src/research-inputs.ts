@@ -55,8 +55,11 @@ export function reproductionFor(snapshotId: string): ResearchReproduction {
   return { format: 1, snapshotId, implementationHash: researchImplementationHash() };
 }
 
-export function assertSameOutcome(saved: BacktestResult, result: BacktestResult): void {
-  if (outcomeIdentity(saved) !== outcomeIdentity(result)) throw new ResearchError("Saved research output drift detected; rerun was not published.", 409);
+export function assertSameOutcome(saved: BacktestResult | string, result: BacktestResult): string {
+  const expectedOutcomeId = typeof saved === "string" ? saved : outcomeIdentity(saved);
+  const outcomeId = outcomeIdentity(result);
+  if (expectedOutcomeId !== outcomeId) throw new ResearchError("Saved research output drift detected; rerun was not published.", 409);
+  return outcomeId;
 }
 
 export function resolveResearchStrategy(id: string, parameters: StrategyParameters): { strategy: StrategyDefinition; parameters: StrategyParameters } {

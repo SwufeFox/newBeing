@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_WORKSPACE_STATE, type Candle } from "@newbeing/core";
-import { canonicalJson, closeDatabaseForTests, datasetSnapshotPath, getDatabase, getExperiment, getSavedSweep, getWorkspaceState, identifyDataset, listExperiments, listSavedSweeps, loadDatasetSnapshot, researchSweepRunSegments, saveResearchResults, saveExperiment, saveWorkspaceState } from "@newbeing/storage";
+import { canonicalJson, closeDatabaseForTests, datasetSnapshotPath, getDatabase, getExperiment, getSavedSweep, getWorkspaceState, identifyDataset, listExperiments, listSavedSweeps, loadDatasetSnapshot, saveDatasetSnapshot, saveResearchResults, saveExperiment, saveWorkspaceState } from "@newbeing/storage";
 import type { ExchangeAdapter } from "@newbeing/market-data";
 import { outcomeIdentity } from "../src/research-inputs.js";
 import { rerunBacktestSweep, rerunResearchBacktest, runBacktestSweep, runResearchBacktest } from "../src/index.js";
@@ -13,7 +13,12 @@ vi.mock("@newbeing/market-data", async (original) => ({ ...await original<typeof
 vi.mock("@newbeing/storage", async (original) => ({ ...await original<typeof import("@newbeing/storage")>(), getCachedCandles: offline.cache }));
 let directory: string;
 const candles: Candle[] = [100, 101, 104, 102, 106, 109, 108, 112, 105, 103, 106, 110].map((close, i) => ({ timestamp: i * 60_000, open: close, high: close + 1, low: close - 1, close, volume: i + 1 }));
+const walkForwardBars: Candle[] = Array.from({ length: 50 }, (_, index) => {
+  const close = 100 + Math.sin(index / 3) * 5 + index / 10;
+  return { timestamp: index * 60_000, open: close, high: close + 1, low: close - 1, close, volume: index + 1 };
+});
 const request = { exchange: "binance" as const, symbol: "BTC/USDT", timeframe: "1m" as const, strategyId: "momentum-reversal", parameters: { lookback: 2, thresholdPct: 1 }, config: { initialCapital: 1000, positionFraction: 1, feeRate: 0, slippageRate: 0, allowShorts: false }, limit: candles.length, openInWorkspace: false };
+const walkForwardRequest = { ...request, limit: walkForwardBars.length, parameter: "thresholdPct", from: 1, to: 2, step: 1, mode: "walk-forward" as const };
 function market(bars = candles): ExchangeAdapter { return { id: "binance", fetchOHLCVSince: vi.fn(async () => structuredClone(bars)) } as unknown as ExchangeAdapter; }
 beforeEach(() => { closeDatabaseForTests(); directory = mkdtempSync(path.join(tmpdir(), "newbeing-research-")); process.env.NEWBEING_DATA_DIR = directory; vi.clearAllMocks(); vi.spyOn(Date, "now").mockReturnValue(candles.length * 60_000); });
 afterEach(() => { vi.restoreAllMocks(); closeDatabaseForTests(); delete process.env.NEWBEING_DATA_DIR; rmSync(directory, { recursive: true, force: true }); });
@@ -103,21 +108,44 @@ describe("saved research inputs", () => {
     expect(() => rerunBacktestSweep(saved.sweepId)).toThrow(/drift/);
     expect(listSavedSweeps()).toHaveLength(2);
   });
-  it("shares walk-forward run mapping and reruns current saved sweeps", async () => {
-    const bars: Candle[] = Array.from({ length: 50 }, (_, index) => {
-      const close = 100 + Math.sin(index / 3) * 5 + index / 10;
-      return { timestamp: index * 60_000, open: close, high: close + 1, low: close - 1, close, volume: index + 1 };
-    });
-    const saved = await runBacktestSweep({ ...request, limit: bars.length, parameter: "thresholdPct", from: 1, to: 2, step: 1, mode: "walk-forward" }, { marketAdapter: market(bars), now: () => bars.length * 60_000 });
-    const expected = saved.runs.map((run) => ({ start: run.segment!.start, end: run.segment!.end }));
-    const legacyShape = structuredClone(saved);
-    for (const run of legacyShape.runs) delete run.segment;
-    delete legacyShape.outcomeVersion;
-    const recovered = researchSweepRunSegments(legacyShape);
-    expect(legacyShape.runs.map((run) => recovered.get(run.resultId))).toEqual(expected);
+  it.each(["current", "legacy"] as const)("reruns %s walk-forward sweeps with the same segment outputs", async (shape) => {
+    const saved = await runBacktestSweep(walkForwardRequest, { marketAdapter: market(walkForwardBars), now: () => walkForwardBars.length * 60_000 });
+    const expected = saved.runs.map(({ segment, outcomeId }) => ({ segment, outcomeId }));
+    if (shape === "legacy") {
+      delete saved.outcomeVersion;
+      for (const run of saved.runs) {
+        const original = getExperiment(run.resultId)!;
+        const parentResult = { ...original, datasetId: saved.datasetId, reproduction: saved.reproduction };
+        getDatabase().run(`UPDATE experiments SET dataset_id = '${saved.datasetId}', result = '${canonicalJson(parentResult).replaceAll("'", "''")}' WHERE result_id = '${run.resultId}'`);
+        delete run.segment;
+        run.outcomeId = "legacy-input-only";
+      }
+      getDatabase().run(`UPDATE saved_sweeps SET result = '${canonicalJson(saved).replaceAll("'", "''")}'`);
+    }
 
+    closeDatabaseForTests();
     const rerun = rerunBacktestSweep(saved.sweepId);
-    expect(rerun.runs.map((run) => ({ start: run.segment!.start, end: run.segment!.end }))).toEqual(expected);
+    expect(rerun.runs.map(({ segment, outcomeId }) => ({ segment, outcomeId }))).toEqual(expected);
+    expect(rerun.rerunOf).toBe(saved.sweepId);
+  });
+
+  it("rejects a walk-forward segment whose verified candles differ from the parent range", async () => {
+    const saved = await runBacktestSweep(walkForwardRequest, { marketAdapter: market(walkForwardBars), now: () => walkForwardBars.length * 60_000 });
+    const firstSegment = saved.runs[0]!.segment!;
+    const edited = walkForwardBars.slice(firstSegment.start, firstSegment.end);
+    edited[0] = { ...edited[0]!, volume: edited[0]!.volume + 1 };
+    const datasetId = saveDatasetSnapshot({ ...request, candles: edited });
+    const reproduction = { ...firstSegment.reproduction, snapshotId: datasetId };
+    const results = saved.runs.map((run) => {
+      const result = getExperiment(run.resultId)!;
+      if (run.segment?.datasetId !== firstSegment.datasetId) return result;
+      run.segment = { ...run.segment, datasetId, reproduction };
+      result.datasetId = datasetId;
+      result.reproduction = reproduction;
+      run.outcomeId = outcomeIdentity(result);
+      return result;
+    });
+    expect(() => saveResearchResults(results, saved)).toThrow(/bindings mismatch/);
   });
 
   it("runs sweeps from saved snapshots without refetching or relabeling data", async () => {
@@ -136,19 +164,14 @@ describe("saved research inputs", () => {
   });
 
   it("filters walk-forward training winners by max drawdown and preserves the constraint on rerun", async () => {
-    const bars: Candle[] = Array.from({ length: 50 }, (_, index) => {
-      const close = 100 + Math.sin(index / 3) * 5 + index / 10;
-      return { timestamp: index * 60_000, open: close, high: close + 1, low: close - 1, close, volume: index + 1 };
-    });
-    const sweepRequest = { ...request, limit: bars.length, parameter: "thresholdPct", from: 1, to: 2, step: 1, mode: "walk-forward" as const };
-    const dependencies = { marketAdapter: market(bars), now: () => bars.length * 60_000 };
-    const unconstrained = await runBacktestSweep(sweepRequest, dependencies);
+    const dependencies = { marketAdapter: market(walkForwardBars), now: () => walkForwardBars.length * 60_000 };
+    const unconstrained = await runBacktestSweep(walkForwardRequest, dependencies);
     const trainingEnds = [25, 30, 35, 40];
     const minimumDrawdowns = trainingEnds.map((end) => Math.min(...unconstrained.runs
       .filter((run) => run.segment?.start === 0 && run.segment.end === end)
       .map((run) => run.metrics.maxDrawdown)));
     const maxTrainingDrawdown = Math.max(...minimumDrawdowns);
-    const constrained = await runBacktestSweep({ ...sweepRequest, maxTrainingDrawdown }, dependencies);
+    const constrained = await runBacktestSweep({ ...walkForwardRequest, maxTrainingDrawdown }, dependencies);
     const report = constrained.walkForward!;
     const expectedWinner = (end: number) => {
       const eligible = constrained.runs
@@ -164,14 +187,14 @@ describe("saved research inputs", () => {
     expect(rerun.walkForward?.selectionConstraints).toEqual({ maxTrainingDrawdown });
     expect(rerun.walkForward?.finalCandidateValue).toBe(report.finalCandidateValue);
     if (Math.min(...minimumDrawdowns) > 0) {
-      await expect(runBacktestSweep({ ...sweepRequest, maxTrainingDrawdown: Math.min(...minimumDrawdowns) / 2 }, dependencies)).rejects.toMatchObject({
+      await expect(runBacktestSweep({ ...walkForwardRequest, maxTrainingDrawdown: Math.min(...minimumDrawdowns) / 2 }, dependencies)).rejects.toMatchObject({
         code: "SWEEP_TRAINING_DRAWDOWN_EXCLUDES_ALL",
         status: 422,
         nextAction: expect.stringContaining("max_training_drawdown"),
       });
     }
     await expect(runBacktestSweep({ ...request, parameter: "thresholdPct", from: 1, to: 2, step: 1, mode: "full-sample", maxTrainingDrawdown: 0.4 }, dependencies)).rejects.toThrow(/only in walk-forward mode/);
-    await expect(runBacktestSweep({ ...sweepRequest, maxTrainingDrawdown: 1.01 }, dependencies)).rejects.toThrow(/between 0 and 1/);
+    await expect(runBacktestSweep({ ...walkForwardRequest, maxTrainingDrawdown: 1.01 }, dependencies)).rejects.toThrow(/between 0 and 1/);
     await expect(runBacktestSweep({ ...request, parameter: "thresholdPct", from: 1, to: 2, step: 1, mode: "full-sample", selectionMetric: "sharpeRatio" }, dependencies)).rejects.toThrow(/only in walk-forward mode/);
   });
   it("selects finite training Sharpe when requested and preserves the rule on rerun", async () => {
