@@ -83,6 +83,7 @@ GitHub Actions runs tests, typecheck, lint, production build, deterministic Play
 - MCP is a local stdio server for explicitly configured local MCP clients. It does not expose an unauthenticated HTTP endpoint and does not make localhost remotely reachable by ChatGPT. A remote ChatGPT connection requires a separately authenticated, access-controlled HTTPS bridge; none is started automatically.
 - Next-stage work is **isolated user-strategy execution** (after sandbox design/review) and a **separately authenticated ChatGPT MCP HTTPS bridge**. Neither is implemented in this iteration.
 - For OHLCV, missing intervals and duplicate timestamps are checked before research/replay. Exchange outages, market-data revisions and the currently forming candle remain visible limitations.
+- **Arbitrage Lab** (`/arbitrage`) is a separate event-level research surface. It freezes a hypothesis, versioned instrument rules, recorded market events, a multi-leg execution model, per-account capital and falsification conditions, then replays them deterministically with a per-account ledger. It never treats an OHLC touch as a maker fill, never assumes two venue legs fill atomically, and never merges USDT/USDC/USD without an observed FX input. Liquidation safety is not modelled. See [the Arbitrage Lab guide](docs/arbitrage-lab.md).
 
 ## Structure
 
@@ -94,6 +95,7 @@ packages/storage/          Drizzle + SQLite repositories
 packages/application/      shared backtest and paper execution services
 packages/mcp/              official MCP TypeScript SDK stdio server
 docs/research/references.md pinned reference map, licenses, findings and decisions
+docs/arbitrage-lab.md      event-level arbitrage research, invariants and model limits
 ```
 
 Reference-driven design and license decisions are recorded in [`docs/research/references.md`](docs/research/references.md). Lightweight Charts attribution is present in the chart footer; no TradingView Advanced Charts source is used.

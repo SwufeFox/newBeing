@@ -143,3 +143,43 @@ export const replaySessions = sqliteTable("replay_sessions", {
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const eventDatasets = sqliteTable("event_datasets", {
+  datasetId: text("dataset_id").primaryKey(),
+  byteLength: integer("byte_length").notNull(),
+  events: integer("events").notNull(),
+  startAt: integer("start_at").notNull(),
+  endAt: integer("end_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const instrumentSpecs = sqliteTable("instrument_specs", {
+  key: text("key").primaryKey(),
+  contentHash: text("content_hash").notNull(),
+  payload: text("payload").notNull(),
+  venue: text("venue").notNull(),
+  underlying: text("underlying").notNull(),
+  settlementCurrency: text("settlement_currency").notNull(),
+  effectiveAt: integer("effective_at").notNull(),
+  observedAt: integer("observed_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const arbitrageExperiments = sqliteTable("arbitrage_experiments", {
+  specId: text("spec_id").primaryKey(),
+  parentSpecId: text("parent_spec_id"),
+  datasetId: text("dataset_id").notNull(),
+  hypothesis: text("hypothesis").notNull(),
+  payload: text("payload").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const arbitrageRuns = sqliteTable("arbitrage_runs", {
+  runId: text("run_id").primaryKey(),
+  specId: text("spec_id").notNull(),
+  outcomeId: text("outcome_id").notNull(),
+  status: text("status").notNull(),
+  checkpoint: text("checkpoint"),
+  report: text("report"),
+  createdAt: text("created_at").notNull(),
+});

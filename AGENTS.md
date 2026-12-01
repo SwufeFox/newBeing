@@ -34,17 +34,18 @@ flowchart LR
 ## Key Directories
 
 - `apps/web/src/app/` — App Router pages and `api/*` route handlers.
-- `apps/web/src/components/` — workstation UI, kebab-case file names (`bottom-dock.tsx`, `watchlist.tsx`).
-- `apps/web/src/lib/` — client/server helpers: route error mapping (`research-route.ts`), local API guard, exchange labels, formatting.
+- `apps/web/src/components/` — workstation UI; kebab-case file names (`bottom-dock.tsx`, `watchlist.tsx`, `arbitrage-lab.tsx`), thin `components/ui/` bridges over ak-ui.
+- `apps/web/src/lib/` — client/server helpers: route error mapping (`research-route.ts`), loopback guard (`local-api-guard.ts`), derivatives HTTP (`derivatives-http.ts`), formatting, i18n.
 - `apps/web/src/store/workspace.ts` — Zustand workspace state and persisted client preferences.
+- `apps/web/src/proxy.ts` — Next 16 middleware equivalent (`export function proxy`), matched on `/api/:path*`.
 - `apps/web/tests/` — Vitest route, guard, and helper contracts.
-- `packages/core/src/` — domain contracts and deterministic math; `packages/core/bench/` has informational benchmarks.
-- `packages/application/src/` — use cases and orchestration seams (`research`, `sweep`, `evaluations`, `replay`, `paper`, `spot`, `derivatives`).
+- `packages/core/src/` — domain contracts and deterministic math; `arbitrage/` holds the event-level multi-leg engine, rule versions, quality checks and PnL reconciliation; `packages/core/bench/` has informational benchmarks.
+- `packages/application/src/` — use cases and orchestration seams (`index.ts` holds `runResearchBacktest`; `research-inputs.ts`, `sweep.ts`, `train-holdout.ts`, `evaluations.ts`, `replay.ts`, `paper.ts`, `spot.ts`, `derivatives.ts`, `arbitrage.ts`, `capture.ts`, `implementation.ts`).
 - `packages/market-data/src/` — exchange adapters, normalized contracts, derivatives normalization and fixtures.
-- `packages/storage/src/` — `db.ts` migrations, `schema.ts`, repositories, `spot.ts`, `derivatives.ts`, `snapshots.ts`, `research.ts`.
-- `packages/mcp/src/` — `server.ts`, `tools.ts`, `derivatives-tools.ts`, `ai-guidance.ts`, `smoke.ts`.
-- `e2e/` — Playwright browser/API flows and API stubs.
-- `docs/` — behavior specs and decision records.
+- `packages/storage/src/` — `db.ts` migrations, `schema.ts`, repositories, `spot.ts`, `derivatives.ts`, `snapshots.ts`, `research.ts`, plus `events.ts` (immutable event chunks) and `arbitrage.ts` (rule versions, frozen specs, runs).
+- `packages/mcp/src/` — `server.ts`, `tools.ts`, `derivatives-tools.ts`, `arbitrage-tools.ts`, `ai-guidance.ts`, `smoke.ts`.
+- `e2e/` — Playwright browser/API flows, API stubs (`api-mocks.ts`), fixture Replay helpers (`replay-api.ts`).
+- `docs/` — behavior specs and dated decision records.
 - `.agents/skills/ak-ui/` — the local ak-ui design skill.
 
 ## Development Commands
@@ -85,6 +86,9 @@ pnpm bench
 - Component files are kebab-case; tests are `*.test.ts` and browser specs are `*.e2e.ts` (`research-route.ts`, `paper-recovery.test.ts`, `workflow-continuity.e2e.ts`).
 - Browser state lives in `apps/web/src/store/workspace.ts` as typed Zustand actions with `persist`. Select grouped fields with `useShallow`. The URL owns the active workspace; persisted client state excludes it. Server sync is optimistic on `updatedAt`; a stale write gets 409, adopts the server version, and retries once.
 - Polling components pause on `document.hidden` and use the narrowest API view available (for example `/api/paper?view=positions`).
+- MCP tools are registered only in `packages/mcp/src/tools.ts` and `derivatives-tools.ts`; the smoke test asserts the exact approved tool list, so adding or renaming a tool requires updating `smoke.ts` deliberately. Tool payloads use the versioned envelope `{ schemaVersion: 1, ok, data, error: { code, retryable, nextAction } }`; failures are returned, not thrown as prose.
+- Browser-mutating routes and MCP writes both refuse during a frozen Replay (`assertResearchAvailable`, `*ReplayBlocked`); keep that guard ahead of any data read that could reveal future bars.
+- Arbitrage research never treats an OHLC touch as a maker fill, never assumes cross-venue atomicity, never merges USDT/USDC/USD without an observed FX input, and never values an unmarked position at zero. See `docs/arbitrage-lab.md` before changing `packages/core/src/arbitrage/`.
 - UI work follows the local ak-ui contract (`.agents/skills/ak-ui/`): CSS imported into the `ak-ui` Tailwind layer, brand values mapped to `--ak-*` tokens, desktop density retained, and 44px touch targets restored under `(hover: none), (pointer: coarse)`.
 - Fixture-fed responses must stay labeled. `NEWBEING_E2E_FIXTURES=1` produces deterministic data outside production; never present fixtures or synthetic candles as live market data.
 
@@ -101,7 +105,6 @@ pnpm bench
 - `docs/functional-architecture.md` — audit/delivery plan (package responsibilities, target boundaries, safety invariants); `docs/derivatives.md`, `docs/sweeps.md`, `docs/research-evaluations.md`, `docs/paper-recovery.md`, `docs/spot-foundation-closure.md` — behavior specs and closure evidence.
 - `docs/ai-interaction-design.md` (MCP workflow), `docs/design-plan.md` (UI hierarchy), `docs/cross-venue-plan.md` / `docs/cross-venue-audit.md` (dated decisions and audits), `docs/research/references.md` (pinned references and licensing). Treat dated status claims as historical; verify current behavior in source.
 - `README.md` — product boundaries and local workflow; `e2e/HANDOFF.md` — fixture-backend limits.
-- `e2e/api-mocks.ts` — deterministic UI fixtures; `e2e/replay-api.ts` — real fixture-backed Replay helpers.
 
 ## Runtime/Tooling Preferences
 
@@ -117,12 +120,12 @@ pnpm bench
 ## Testing & QA
 
 - Vitest `5.0.5` for packages and web routes (`*.test.ts`); Playwright `1.64.1` for browser/API E2E (`*.e2e.ts`). The `application`, `storage`, and `web` vitest configs set a 20s test timeout; hooks keep the 10s default. MCP's `test` and `smoke` scripts both run `tsx src/smoke.ts`.
-- Suites: `packages/*/tests/`, `apps/web/tests/`, `e2e/`. `pnpm test` builds packages first and runs suites serially. No coverage threshold is configured.
+- Suites: `packages/*/tests/`, `apps/web/tests/`, `e2e/`. `pnpm test` builds packages first and runs suites serially. No coverage threshold is configured, so do not assume coverage gates.
 - Storage-backed tests must isolate state: `closeDatabaseForTests()`, a fresh `mkdtempSync` directory, `process.env.NEWBEING_DATA_DIR = directory`, then close and remove it in cleanup. Never run storage tests against the default/shared database. See `packages/storage/tests/derivatives.test.ts`.
 - Crash/restart behavior uses subprocess stages in `packages/storage/tests/paper-recovery.test.ts` (`crashAt`: `created`, `submitted`, `wallet-write`, `committed`), asserting persisted recovery and idempotency at exit 73.
 - Snapshot interruption is proven at `temp-written`, `file-published`, and `metadata-published` (`packages/storage/tests/snapshots.test.ts`); Replay guards inject SQLite `RAISE(ABORT)` triggers (`replay-execution.test.ts`).
 - E2E defaults to `NEWBEING_E2E_FIXTURES=1`, a fresh `.newbeing/e2e-<NEWBEING_E2E_RUN_ID>` directory (`NEWBEING_E2E_DATA_DIR` overrides) shared by server and workers, port 3100, and `.next-e2e`. One worker; 120s test/navigation timeouts; CI uses one retry and forbids `.only`. `PLAYWRIGHT_BASE_URL` must be `localhost`, `127.0.0.1`, or `::1`.
 - `PLAYWRIGHT_API_STUBS=1` selects browser-only mocks; real-ledger and real-Replay cases deliberately skip in that mode (Paper full-close, proxy guard, manual Replay training, evaluation/research-history flows, and the derivatives→Replay handoff).
-- MCP verification is the stdio smoke client (`packages/mcp/src/smoke.ts`); it checks the approved tool set, guidance text, snapshot-based sweep reproduction, draft non-executability, and Replay restrictions against a disposable `NEWBEING_DATA_DIR`.
+- MCP verification is the stdio smoke client (`packages/mcp/src/smoke.ts`); it checks the approved 26-tool set, guidance text, snapshot-based sweep reproduction, draft non-executability, and Replay restrictions against a disposable `NEWBEING_DATA_DIR`.
 - `pnpm bench` builds core and runs `packages/core/bench/backtest.mjs` on synthetic 1k/10k/100k bars, reporting backtest and signal timings plus heap delta. Override with `BENCH_SIZES`, `BENCH_WARMUPS`, `BENCH_REPEATS`, `BENCH_POSITION_FRACTION`. Results are informational, never CI gates.
 - Before claiming a change works, run the specific test or scenario that exercises it — a passing unrelated suite is not proof. For UI changes, inspect the real browser at desktop and narrow widths, including keyboard focus, open/closed, disabled, error, and loading states.

@@ -1,6 +1,6 @@
 # AI 交互设计
 
-状态：本机 MCP 研究工作流已实现，包括 19 个工具、3 个 Prompts、2 个 Resources、有界历史区间、walk-forward sweep 与保存结果复现。模型由用户选择的 MCP 客户端提供；newBeing 不内嵌模型或保存模型密钥。
+状态：本机 MCP 研究工作流已实现，包括 26 个工具、3 个 Prompts、2 个 Resources、有界历史区间、walk-forward sweep 与保存结果复现、事件级套利实验。模型由用户选择的 MCP 客户端提供；newBeing 不内嵌模型或保存模型密钥。
 
 ## 决策
 
@@ -22,7 +22,7 @@ AI 负责理解问题、按流程调用工具和解释结果；市场数据、�
 
 ## 当前可用能力
 
-当前 MCP 注册 19 个工具：
+当前 MCP 注册 26 个工具：
 
 - 上下文与行情：`get_workspace_context`、`get_market_data`。
 - 策略与研究：`list_strategies`、`get_strategy`、`run_backtest`、`get_backtest_result`、`list_experiments`。
@@ -30,6 +30,7 @@ AI 负责理解问题、按流程调用工具和解释结果；市场数据、�
 - 草稿与本地导航：`create_strategy`、`update_strategy`、`open_workspace_view`。
 - Paper：`get_portfolio`、`prepare_order`。
 - 衍生品只读：`list_derivative_instruments`、`get_derivative_market`、`get_derivative_portfolio`。
+- 套利实验：`list_arbitrage_datasets`、`get_arbitrage_opportunities`、`list_arbitrage_experiments`、`freeze_arbitrage_experiment`、`run_arbitrage_experiment`、`get_arbitrage_run`、`list_arbitrage_runs`。它们与 Web 共用应用层用例：冻结的实验只回放已记录事件，不取当前行情，不复制撮合或账本计算；Frozen Replay 期间同样被拒绝。详见 [套利实验台](arbitrage-lab.md)。
 
 `get_market_data` 默认只返回范围、缺口和来源摘要，传 `include_bars: true` 才返回最多 500 根 bars。行情、回测和 Paper 账户读取可显式传 `exchange`，省略时沿用工作区 venue；`prepare_order` 仍绑定当前 workspace。`run_backtest` 默认仍会选择本地 Research 视图以兼容旧客户端；AI 流程应传 `open_in_workspace: false`，除非用户要求切换本地视图。草稿源码不可执行；Paper 预览只能由用户在 UI 确认。Frozen Replay 由服务端限制 venue、已揭示行情和研究历史。
 

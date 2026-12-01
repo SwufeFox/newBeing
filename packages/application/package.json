@@ -5,10 +5,36 @@
   "type": "module",
   "types": "./src/index.ts",
   "exports": {
-    ".": { "types": "./src/index.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
-    "./derivatives-types": { "types": "./src/derivatives-types.ts", "import": "./dist/derivatives-types.js", "default": "./dist/derivatives-types.js" },
-    "./derivatives": { "types": "./src/derivatives.ts", "import": "./dist/derivatives.js", "default": "./dist/derivatives.js" },
-    "./sweep-values": { "types": "./src/sweep-values.ts", "import": "./dist/sweep-values.js", "default": "./dist/sweep-values.js" }
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./derivatives-types": {
+      "types": "./src/derivatives-types.ts",
+      "import": "./dist/derivatives-types.js",
+      "default": "./dist/derivatives-types.js"
+    },
+    "./derivatives": {
+      "types": "./src/derivatives.ts",
+      "import": "./dist/derivatives.js",
+      "default": "./dist/derivatives.js"
+    },
+    "./sweep-values": {
+      "types": "./src/sweep-values.ts",
+      "import": "./dist/sweep-values.js",
+      "default": "./dist/sweep-values.js"
+    },
+    "./arbitrage": {
+      "types": "./src/arbitrage.ts",
+      "import": "./dist/arbitrage.js",
+      "default": "./dist/arbitrage.js"
+    },
+    "./capture": {
+      "types": "./src/capture.ts",
+      "import": "./dist/capture.js",
+      "default": "./dist/capture.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -22,5 +48,8 @@
     "decimal.js": "^10.6.0",
     "zod": "^4.6.7"
   },
-  "devDependencies": { "vitest": "^5.0.5", "typescript": "5.9.3" }
+  "devDependencies": {
+    "vitest": "^5.0.5",
+    "typescript": "5.9.3"
+  }
 }

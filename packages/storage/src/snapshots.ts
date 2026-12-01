@@ -4,22 +4,9 @@ import path from "node:path";
 import { eq } from "drizzle-orm";
 import { getDatabase, storageDirectory } from "./db.js";
 import { datasetSnapshots } from "./schema.js";
-import { MAX_RESEARCH_BARS, type Candle, type ExchangeId, type Timeframe } from "@newbeing/core";
+import { canonicalJson, MAX_RESEARCH_BARS, type Candle, type ExchangeId, type Timeframe } from "@newbeing/core";
 
-/** Sorted object keys, array order preserved, finite numbers as Number.toString; -0 is 0. */
-export function canonicalJson(value: unknown): string {
-  if (value === null) return "null";
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new Error("Canonical JSON requires finite numbers.");
-    return value.toString();
-  }
-  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${Array.from(value, canonicalJson).join(",")}]`;
-  if (typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(",")}}`;
-  }
-  throw new Error("Unsupported canonical JSON value.");
-}
+export { canonicalJson } from "@newbeing/core";
 
 export type SnapshotStage = "temp-written" | "file-published" | "metadata-published";
 function snapshotDirectory(): string { return path.join(storageDirectory(), "datasets"); }

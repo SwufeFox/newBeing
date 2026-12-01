@@ -38,6 +38,7 @@ export default defineConfig({
   reporter: "list",
   use: {
     baseURL: externalBaseURL ?? "http://127.0.0.1:3100",
+    extraHTTPHeaders: { Origin: externalBaseURL ?? "http://127.0.0.1:3100" },
     ...devices["Desktop Chrome"],
     viewport: { width: 1440, height: 1200 },
     headless: true,

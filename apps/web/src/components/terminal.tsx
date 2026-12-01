@@ -30,7 +30,7 @@ import { Button } from "@/components/ui/button";
 import { backtestReplayRequest } from "@/lib/backtest-replay";
 import { SettingsDialog } from "@/components/settings-dialog";
 import { translate, useCopy, useLocale, type CopyTable } from "@/lib/i18n";
-import { isRunId, isWorkspaceSlug, runPath, SLUG_WORKSPACE, WORKSPACE_PATH, type WorkspaceId } from "@/lib/workspace-routes";
+import { ARBITRAGE_PATH, isRunId, isWorkspaceSlug, runPath, SLUG_WORKSPACE, WORKSPACE_PATH, type WorkspaceId } from "@/lib/workspace-routes";
 import { formatCompactAmount, formatQuotePrice } from "@/lib/price-format";
 import { STRATEGY_NAMES } from "@/lib/strategy-labels";
 
@@ -73,6 +73,7 @@ interface ShellCopy {
   executionAria: (name: string) => string;
   loading: string;
   openingDerivatives: string;
+  openingArbitrage: string;
   leavingReplayForDerivatives: string;
   marketAria: (name: string) => string;
   settings: string;
@@ -100,6 +101,7 @@ const SHELL_COPY: CopyTable<ShellCopy> = {
     executionAria: (name) => `Execution mode: paper-only. Live trading disabled. Active workspace: ${name}.`,
     loading: "Loading local workspace…",
     openingDerivatives: "Opening Derivatives…",
+    openingArbitrage: "Opening Arbitrage Lab…",
     leavingReplayForDerivatives: "Opening Derivatives… Replay is paused; your session is kept.",
     marketAria: (name) => `${name} market workspace`,
     settings: "Workstation settings",
@@ -125,6 +127,7 @@ const SHELL_COPY: CopyTable<ShellCopy> = {
     executionAria: (name) => `执行模式：仅模拟盘。实盘交易已禁用。当前工作区：${name}。`,
     loading: "正在加载本地工作区…",
     openingDerivatives: "正在进入衍生品…",
+    openingArbitrage: "正在进入套利实验台…",
     leavingReplayForDerivatives: "正在进入衍生品… 回放已暂停，会话已保留。",
     marketAria: (name) => `${name}行情工作区`,
     settings: "工作台设置",
@@ -1204,6 +1207,9 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
   const router = useRouter();
   const [derivativesPending, startWorkbenchTransition] = useTransition();
   const [leavingReplayForDerivatives, setLeavingReplayForDerivatives] = useState(false);
+  /* Which sibling route the pending transition is opening. The shell shows one
+     status line for both, so it must name the destination it is actually loading. */
+  const [pendingWorkbench, setPendingWorkbench] = useState<"derivatives" | "arbitrage" | null>(null);
   const replayConfirmed = useWorkspaceStore((state) => state.replayConfirmedJson === replayIdentity(state));
   const replaySyncError = useWorkspaceStore((state) => state.replaySyncError);
   const retryReplaySync = useWorkspaceStore((state) => state.retryReplaySync);
@@ -1268,15 +1274,17 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
   }, [setWorkspace]);
 
   const navigateWorkbench = useCallback((view: WorkbenchView): void => {
-    if (view === "derivatives") {
+    if (view === "derivatives" || view === "arbitrage") {
       if (derivativesPending) return;
+      const target = view === "derivatives" ? "/derivatives" : ARBITRAGE_PATH;
       const leavingReplay = useWorkspaceStore.getState().activeWorkspace === "replay";
       const replaceBridge = leavingReplay && window.location.pathname !== WORKSPACE_PATH.terminal;
       setLeavingReplayForDerivatives(leavingReplay);
+      setPendingWorkbench(view);
       startWorkbenchTransition(() => {
         if (leavingReplay) setPage("terminal");
-        if (replaceBridge) router.replace("/derivatives");
-        else router.push("/derivatives");
+        if (replaceBridge) router.replace(target);
+        else router.push(target);
       });
     } else setPage(view);
   }, [derivativesPending, router, setPage]);
@@ -1981,7 +1989,11 @@ export function Terminal({ routeWorkspace, routeRunId }: { routeWorkspace?: Work
       {derivativesPending && (
         <div role="status" className="workspace-transition-status">
           <LoaderCircle className="spin" size={14} aria-hidden="true" />
-          <span>{leavingReplayForDerivatives ? shell.leavingReplayForDerivatives : shell.openingDerivatives}</span>
+          <span>
+            {leavingReplayForDerivatives
+              ? shell.leavingReplayForDerivatives
+              : pendingWorkbench === "arbitrage" ? shell.openingArbitrage : shell.openingDerivatives}
+          </span>
         </div>
       )}
 

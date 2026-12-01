@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/client";
-import { DEFAULT_WORKSPACE_STATE, MAX_RESEARCH_BARS, type ReplaySession } from "@newbeing/core";
-import { beginPaperIntent, identifyDataset, listPaperRecoveries, paperAccountId, advanceReplaySession, closeDatabaseForTests, commandReplay, createConfiguredReplaySession, saveDatasetSnapshot, saveWorkspaceState } from "@newbeing/storage";
+import { DEFAULT_WORKSPACE_STATE, MAX_RESEARCH_BARS, type InstrumentSpecVersion, type ReplaySession } from "@newbeing/core";
+import { beginPaperIntent, identifyDataset, listPaperRecoveries, paperAccountId, advanceReplaySession, closeDatabaseForTests, commandReplay, createConfiguredReplaySession, saveDatasetSnapshot, saveWorkspaceState, saveEventDataset, saveInstrumentSpec } from "@newbeing/storage";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -51,6 +51,68 @@ const structuredSweepFailureSchema = z.object({
   error: z.object({ code: z.string(), nextAction: z.string() }),
 });
 
+
+function arbitrageEvents() {
+  const T0 = 1_760_000_000_000;
+  const base = (id: string, instrumentKey: string, observedAt: number, payload: Record<string, unknown>, venue: "binance" | "okx") => ({
+    id, kind: payload.kind as string, instrumentKey, venue, exchangeTime: observedAt, observedAt,
+    timePrecisionMs: 1, sequence: null, collectorVersion: "smoke/1.0.0",
+    provenance: "test-fixture" as const, quality: "ok" as const, payload,
+  });
+  return [
+    base("a1", "binance:BTCUSDT", T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }, "binance"),
+    base("a2", "okx:BTC-USDT-SWAP", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "500" }], asks: [{ price: "102", quantity: "500" }] }, "okx"),
+    base("a3", "binance:BTCUSDT", T0 + 60_000, { kind: "mark", price: "101" }, "binance"),
+    base("a4", "okx:BTC-USDT-SWAP", T0 + 60_000, { kind: "mark", price: "101" }, "okx"),
+  ] as never;
+}
+
+function arbitrageRule(key: string, venue: "binance" | "okx", productId: string, extra: Partial<InstrumentSpecVersion>): InstrumentSpecVersion {
+  return {
+    key, venue, productId, version: 1, underlying: "BTC", quoteCurrency: "USDT", settlementCurrency: "USDT",
+    marginCurrency: null, quantityUnit: "contract", contractMultiplier: "1", quantityStep: "1", priceTick: "0.1",
+    minimumQuantity: "1", minimumNotional: null,
+    marketType: "perpetual", funding: null, expiry: null, conversion: null,
+    source: { uri: "https://example.invalid/rules", publishedAt: null, observedAt: 1_759_999_000_000, rawHash: "b".repeat(64), confirmation: "confirmed" },
+    effectiveAt: 1_759_999_000_000, supersededAt: null, ...extra,
+  };
+}
+
+function arbitrageSpotRule(): InstrumentSpecVersion {
+  return arbitrageRule("binance:BTCUSDT", "binance", "BTCUSDT", { marketType: "spot", quantityUnit: "base" });
+}
+
+function arbitragePerpRule(): InstrumentSpecVersion {
+  return arbitrageRule("okx:BTC-USDT-SWAP", "okx", "BTC-USDT-SWAP", { contractMultiplier: "1" });
+}
+
+function baseArbitrageArguments(datasetId: string) {
+  return {
+    hypothesis: "Smoke: spot/perp basis on recorded fixture events.",
+    dataset_id: datasetId,
+    instrument_keys: ["binance:BTCUSDT", "okx:BTC-USDT-SWAP"],
+    legs: [
+      { client_order_id: "spot", account: "binance-cash", instrument_key: "binance:BTCUSDT", side: "buy", quantity: "1", order_type: "market", limit_price: null, post_only: false },
+      { client_order_id: "perp", account: "okx-margin", instrument_key: "okx:BTC-USDT-SWAP", side: "sell", quantity: "100", order_type: "market", limit_price: null, post_only: false },
+    ],
+    max_unhedged_exposure: "10",
+    max_naked_time_ms: 60_000,
+    count_pending_exposure: true,
+    failure_policy: "hold-and-flag",
+    remediation_price_limit: null,
+    exit_price_limit: null,
+    execution: { id: "smoke", version: "1", order_delay_ms: 0, cancel_delay_ms: 0, queue_model: "trade-through", depth_share: null, maker_fee_rate: "0", taker_fee_rate: "0.0005", slippage_rate: "0" },
+    capital: [
+      { account: "binance-cash", venue: "binance", currency: "USDT", amount: "10000" },
+      { account: "okx-margin", venue: "okx", currency: "USDT", amount: "10000" },
+    ],
+    terminal_policy: "leave-open",
+    falsification: [{ code: "NO_EDGE", description: "net must stay under 5", metric: "netPnl", comparator: ">", threshold: "5" }],
+    evidence: { dataset: "test-fixture", instruments: "observed", funding: "missing", fx: "missing", depth: "observed" },
+    parent_spec_id: null,
+  };
+}
+
 try {
   await client.connect(transport);
   const tools = await client.listTools();
@@ -58,7 +120,7 @@ try {
   const required = ["get_workspace_context", "get_market_data", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "prepare_order"];
   const missing = required.filter((name) => !names.includes(name));
   if (missing.length > 0) throw new Error(`MCP tool registration missing: ${missing.join(", ")}`);
-  const expected = ["get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view", "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio"];
+  const expected = ["get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view", "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio", "list_arbitrage_datasets", "get_arbitrage_opportunities", "list_arbitrage_experiments", "freeze_arbitrage_experiment", "run_arbitrage_experiment", "get_arbitrage_run", "list_arbitrage_runs"];
   if (names.length !== expected.length || expected.some((name) => !names.includes(name))) throw new Error("MCP execution surface changed; only the approved tools may be registered.");
   const prompts = await client.listPrompts();
   if (["research_question", "explain_result", "replay_review"].some((name) => !prompts.prompts.some((prompt) => prompt.name === name))) throw new Error("MCP prompt registration is incomplete.");
@@ -68,6 +130,34 @@ try {
   if (["newbeing://agent-guide/v1", "newbeing://safety/v1"].some((uri) => !resources.resources.some((resource) => resource.uri === uri))) throw new Error("MCP policy resources are incomplete.");
   const guide = await client.readResource({ uri: "newbeing://agent-guide/v1" });
   if (!guide.contents.some((item) => "text" in item && item.text.includes(`${MAX_RESEARCH_BARS.toLocaleString("en-US")} completed bars`) && item.text.includes("candidateRuns") && item.text.includes("SWEEP_NO_FINITE_TRAINING_SHARPE"))) throw new Error("MCP agent guide omitted bounded sweep evidence or stable failure guidance.");
+  /* ── Arbitrage Lab: the same application use cases the web routes call. ── */
+  const arbitrageDataset = await client.callTool({ name: "list_arbitrage_datasets", arguments: {} });
+  const arbitrageDatasets = readPayload(arbitrageDataset) as { datasets: unknown[] };
+  if (!Array.isArray(arbitrageDatasets.datasets)) throw new Error("Arbitrage dataset listing is not an array.");
+
+  const arbitrationSpec = saveEventDataset(arbitrageEvents(), { createdAt: "2026-12-01T00:00:00.000Z" });
+  for (const spec of [arbitrageSpotRule(), arbitragePerpRule()]) saveInstrumentSpec(spec);
+  const arbitrageOpportunities = await client.callTool({
+    name: "get_arbitrage_opportunities",
+    arguments: { dataset_id: arbitrationSpec.datasetId },
+  });
+  const opportunities = readPayload(arbitrageOpportunities) as { items: Array<{ grossSpread: string }>; feeBasis: string };
+  if (opportunities.feeBasis !== "not applied") throw new Error("Arbitrage opportunities applied fees that were not supplied.");
+  if (!Array.isArray(opportunities.items)) throw new Error("Arbitrage opportunities are not an array.");
+
+  const frozen = await client.callTool({
+    name: "freeze_arbitrage_experiment",
+    arguments: baseArbitrageArguments(arbitrationSpec.datasetId),
+  });
+  const frozenSpec = readPayload(frozen) as { spec: { specId: string } };
+  const run = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
+  const runReport = readPayload(run) as { report: { outcomeId: string; pnl: { reconciled: boolean; netPnl: string | null } } };
+  if (!runReport.report.pnl.reconciled) throw new Error("Arbitrage run report is not reconciled.");
+  const rerun = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
+  const rerunReport = readPayload(rerun) as { report: { outcomeId: string } };
+  if (rerunReport.report.outcomeId !== runReport.report.outcomeId) throw new Error("Arbitrage replay produced a different outcome.");
+  const listedRuns = await client.callTool({ name: "list_arbitrage_runs", arguments: {} });
+  if (!Array.isArray((readPayload(listedRuns) as { runs: unknown[] }).runs)) throw new Error("Arbitrage run listing is not an array.");
   const researchBars = Array.from({ length: 80 }, (_, index) => {
     const close = 100 + Math.sin(index / 2.7) * 8 + Math.sin(index / 7) * 3 + index * 0.03;
     return { timestamp: index * 60_000, open: close, high: close + 1, low: close - 1, close, volume: index + 1 };
@@ -262,6 +352,7 @@ try {
     replayBoundaries: true,
     isolatedDatabase: true,
   }));
+
 } finally {
   await client.close();
   closeDatabaseForTests();

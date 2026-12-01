@@ -29,6 +29,10 @@ export function isWorkspaceSlug(value: string): value is WorkspaceSlug {
 /** A saved run is addressable on its own: the link opens Research with that
  *  result loaded. Kept out of the `/w/` segment so the shell keeps one mounted
  *  page while the address changes under it. */
+/** The Arbitrage Lab is its own route, like Derivatives: it is a research surface,
+ *  not a fourth tab inside the three-view workstation shell. */
+export const ARBITRAGE_PATH = "/arbitrage";
+
 export function runPath(resultId: string): string {
   return `/runs/${encodeURIComponent(resultId)}`;
 }

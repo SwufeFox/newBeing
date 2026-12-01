@@ -1,0 +1,106 @@
+import { expect, test } from "@playwright/test";
+
+/**
+ * Arbitrage Lab browser contract. Runs against the real app with an isolated data
+ * directory; it seeds a recorded dataset and a frozen experiment through the same API
+ * the UI calls, then checks the three decision views and narrow-screen behaviour.
+ */
+const T0 = 1_760_000_000_000;
+
+// `use.extraHTTPHeaders` sends the same-host Origin the loopback guard requires.
+const json = { "Content-Type": "application/json" };
+
+async function seed(request: import("@playwright/test").APIRequestContext): Promise<string> {
+  const rule = (key: string, productId: string, venue: "binance" | "okx", extra: Record<string, unknown>) => ({
+    key, venue, productId, version: 1, underlying: "BTC", quoteCurrency: "USDT", settlementCurrency: "USDT",
+    marginCurrency: null, quantityUnit: "contract", contractMultiplier: "1", quantityStep: "1", priceTick: "0.1",
+    minimumQuantity: "1", minimumNotional: null, marketType: "perpetual", funding: null, expiry: null, conversion: null,
+    source: { uri: "https://example.invalid/rules", publishedAt: null, observedAt: T0, rawHash: "c".repeat(64), confirmation: "confirmed" },
+    effectiveAt: T0, supersededAt: null, ...extra,
+  });
+  const spot = rule("binance:BTCUSDT", "BTCUSDT", "binance", { marketType: "spot", quantityUnit: "base" });
+  const perp = rule("okx:BTC-USDT-SWAP", "BTC-USDT-SWAP", "okx", {});
+  for (const spec of [spot, perp]) {
+    const response = await request.post("/api/arbitrage/instruments", { data: spec, headers: json });
+    expect(response.status(), await response.text()).toBeLessThan(300);
+  }
+  const event = (id: string, instrumentKey: string, venue: "binance" | "okx", observedAt: number, payload: Record<string, unknown>) => ({
+    id, kind: payload.kind, instrumentKey, venue, exchangeTime: observedAt, observedAt,
+    timePrecisionMs: 1, sequence: null, collectorVersion: "e2e/1.0.0",
+    provenance: "test-fixture", quality: "ok", payload,
+  });
+  const importResponse = await request.post("/api/arbitrage/datasets", {
+    headers: json,
+    data: {
+      events: [
+        event("e1", spot.key, "binance", T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
+        event("e2", perp.key, "okx", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "50" }], asks: [{ price: "102", quantity: "50" }] }),
+        event("e3", spot.key, "binance", T0 + 60_000, { kind: "mark", price: "101" }),
+        event("e4", perp.key, "okx", T0 + 60_000, { kind: "mark", price: "101" }),
+      ],
+    },
+  });
+  expect(importResponse.status(), await importResponse.text()).toBe(201);
+  const datasetId = (await importResponse.json() as { manifest: { datasetId: string } }).manifest.datasetId;
+  const frozen = await request.post("/api/arbitrage/experiments", {
+    headers: json,
+    data: {
+      hypothesis: "E2E: recorded spot premium over the perpetual exceeds the round-trip cost.",
+      datasetId,
+      instrumentKeys: [spot.key, perp.key],
+      legs: [
+        { clientOrderId: "spot", account: "cash", instrumentKey: spot.key, side: "buy", quantity: "1", orderType: "market", limitPrice: null, postOnly: false },
+        { clientOrderId: "perp", account: "margin", instrumentKey: perp.key, side: "sell", quantity: "100", orderType: "market", limitPrice: null, postOnly: false },
+      ],
+      policy: { maxUnhedgedExposure: "10", maxNakedTimeMs: 60_000, countPendingExposure: true, failurePolicy: "hold-and-flag", remediationPriceLimit: null, exitPriceLimit: null },
+      execution: { id: "e2e", version: "1", orderDelayMs: 0, cancelDelayMs: 0, queueModel: "trade-through", depthShare: null, makerFeeRate: "0", takerFeeRate: "0.001", slippageRate: "0" },
+      capital: [
+        { account: "cash", venue: "binance", currency: "USDT", amount: "10000" },
+        { account: "margin", venue: "okx", currency: "USDT", amount: "10000" },
+      ],
+      terminalPolicy: "close-at-last-event",
+      falsification: [{ code: "EDGE_BELOW_COST", description: "net must not exceed 5", metric: "netPnl", comparator: ">", threshold: "5" }],
+      evidence: { dataset: "test-fixture", instruments: "observed", funding: "missing", fx: "missing", depth: "observed" },
+      parentSpecId: null,
+      sample: null,
+    },
+  });
+  expect(frozen.status(), await frozen.text()).toBe(201);
+  const specId = (await frozen.json() as { spec: { specId: string } }).spec.specId;
+  const runResponse = await request.post("/api/arbitrage/runs", { data: { specId }, headers: json });
+  expect(runResponse.status(), await runResponse.text()).toBe(201);
+  return specId;
+}
+
+test.describe("Arbitrage Lab", () => {
+  test("shows recorded evidence, runs a frozen experiment and reports reconciliation", async ({ page, request }) => {
+    await seed(request);
+    await page.goto("/arbitrage");
+    // The first request compiles the new route; the heading is the readiness signal.
+    await expect(page.getByRole("heading", { name: "Arbitrage Lab" })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("tab", { name: "Opportunities" })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByText("Recorded cross-venue spread")).toBeVisible();
+    await expect(page.getByRole("tablist")).toHaveAttribute("aria-label", "Arbitrage Lab");
+
+    await page.getByRole("tab", { name: "Experiments" }).click();
+    await expect(page.getByText("recorded spot premium", { exact: false })).toBeVisible();
+
+    await page.getByRole("tab", { name: "Evidence" }).click();
+    await expect(page.getByRole("status")).toContainText(/Reconciled/);
+    await expect(page.getByText("EDGE_BELOW_COST")).toBeVisible();
+    await expect(page.getByText(/Not modelled/).first()).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByRole("tab", { name: "Evidence" })).toBeVisible();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(2);
+  });
+
+  test("keeps the lab out of the shell views and available from navigation", async ({ page }) => {
+    await page.goto("/w/markets");
+    await expect(page.getByRole("link", { name: /Arbitrage/ })).toBeVisible();
+    await page.getByRole("link", { name: /Arbitrage/ }).first().click();
+    await expect(page).toHaveURL(/\/arbitrage$/, { timeout: 60_000 });
+    await expect(page.getByRole("heading", { name: "Arbitrage Lab" })).toBeVisible({ timeout: 60_000 });
+  });
+});

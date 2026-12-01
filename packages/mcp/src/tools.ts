@@ -23,6 +23,7 @@ import {
 import { assertResearchAvailable, ResearchError, readPaperAccount, readPaperRecoveryState, readSharedSpotAccount, rerunBacktestSweep, rerunResearchBacktest, runBacktestSweep, runResearchBacktest, SpotReplayBlockedError, type SweepResult } from "@newbeing/application";
 import { registerAIGuidance } from "./ai-guidance.js";
 import { registerDerivativesTools } from "./derivatives-tools.js";
+import { registerArbitrageTools } from "./arbitrage-tools.js";
 
 const timeframe = z.enum(["1m", "5m", "15m", "30m", "1h", "4h", "1d"]);
 const exchangeSchema = z.enum(["binance", "coinbaseexchange", "kraken", "okx"]);
@@ -187,6 +188,7 @@ export function createNewBeingMcpServer(): McpServer {
   const server = new McpServer({ name: "newbeing-local-research", version: "0.1.0" });
   registerAIGuidance(server);
   registerDerivativesTools(server);
+  registerArbitrageTools(server);
 
   server.registerTool("get_workspace_context", {
     title: "Get newBeing workspace context",

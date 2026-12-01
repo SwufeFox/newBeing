@@ -114,6 +114,27 @@ function migrateSchema(sqlite: Database.Database): void {
     CREATE TABLE IF NOT EXISTS replay_executions (
       session_id TEXT PRIMARY KEY REFERENCES replay_sessions(id), payload TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS event_datasets (
+      dataset_id TEXT PRIMARY KEY, byte_length INTEGER NOT NULL, events INTEGER NOT NULL,
+      start_at INTEGER NOT NULL, end_at INTEGER NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS event_datasets_created_at_idx ON event_datasets(created_at DESC);
+    CREATE TABLE IF NOT EXISTS instrument_specs (
+      key TEXT PRIMARY KEY, content_hash TEXT NOT NULL, payload TEXT NOT NULL, venue TEXT NOT NULL,
+      underlying TEXT NOT NULL, settlement_currency TEXT NOT NULL, effective_at INTEGER NOT NULL,
+      observed_at INTEGER NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS instrument_specs_lookup_idx ON instrument_specs(venue, underlying, effective_at DESC);
+    CREATE TABLE IF NOT EXISTS arbitrage_experiments (
+      spec_id TEXT PRIMARY KEY, parent_spec_id TEXT, dataset_id TEXT NOT NULL, hypothesis TEXT NOT NULL,
+      payload TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS arbitrage_experiments_created_at_idx ON arbitrage_experiments(created_at DESC);
+    CREATE TABLE IF NOT EXISTS arbitrage_runs (
+      run_id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, outcome_id TEXT NOT NULL, status TEXT NOT NULL,
+      checkpoint TEXT, report TEXT, created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS arbitrage_runs_spec_idx ON arbitrage_runs(spec_id, created_at DESC);
   `);
   sqlite.exec("CREATE TABLE IF NOT EXISTS derivatives_accounts (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   const ordersTable = sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'derivatives_orders'").get();
