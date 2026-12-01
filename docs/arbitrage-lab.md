@@ -17,8 +17,8 @@ Route: `/arbitrage`. MCP exposes the same use cases through `list_arbitrage_*`, 
 | Reconciliation | single-currency net PnL must equal cash delta + position value delta; unmarked positions and mixed currencies report `null` with a reason | `reconcile` in the engine |
 | Markout | 30s / 5m / 15m samples in settlement currency, sized by the contract multiplier and kept separate from net PnL | engine `matureMarkouts` |
 | Bounded capture | public spot depth and native derivatives quotes, per-response receive time, event/duration/byte limits, cancellation, and retention of events recorded before a later public-read failure | `packages/application/src/capture.ts` |
-| Run persistence and resume | checkpoint every N events, event budget, resume re-derives the prefix and refuses a mismatched checkpoint | `runFrozenExperiment` |
-| UI | `/arbitrage`: Opportunities, Experiments, Evidence panels | `apps/web/src/components/arbitrage-lab.tsx` |
+| Run persistence and resume | Version 2 checkpoints store a running fill digest. Resume replays and verifies the saved prefix, including checkpoints with inline fills from a matching build | `runFrozenExperiment` |
+| UI | `/arbitrage` loads spreads and run evidence when their respective panels are selected | `apps/web/src/components/arbitrage-lab.tsx` |
 
 ## Usage
 

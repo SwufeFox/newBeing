@@ -189,6 +189,34 @@ describe("multi-leg execution", () => {
     expect(hedge.status).toBe("filled");
   });
 
+  it("advances naked time on unchanged exposure and removes pending exposure when cancellations take effect", () => {
+    const rule = instrument({ key: "binance:PENDING", venue: "binance", productId: "PENDING" });
+    const spec = specFor([marketLeg("first", rule.key, "buy", "1"), marketLeg("second", rule.key, "sell", "2")], fundedCash, {
+      execution: { ...execution, cancelDelayMs: 2 }, terminalPolicy: "leave-open",
+    });
+    spec.basket.policy.countPendingExposure = true;
+    spec.basket.policy.maxUnhedgedExposure = "1";
+    spec.basket.policy.maxNakedTimeMs = 1;
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [] });
+    engine.requestCancel("first", T0 + 1);
+    engine.requestCancel("second", T0 + 2);
+    const mark = (offset: number) => event(`mark-${offset}`, rule.key, T0 + offset, { kind: "mark", price: "100" });
+
+    engine.apply(mark(2));
+    expect(engine.report(T0 + 2).risk).toEqual({
+      maxUnhedgedExposure: "3", nakedTimeMs: 2, breaches: ["EXPOSURE_LIMIT:3", "NAKED_TIME_LIMIT:2"],
+    });
+    engine.apply(mark(3));
+    engine.apply(mark(4));
+    engine.apply(mark(10));
+    const report = engine.report(T0 + 10);
+    expect(report.legs.map((leg) => leg.status)).toEqual(["cancelled", "cancelled"]);
+    expect(report.risk).toEqual({
+      maxUnhedgedExposure: "3", nakedTimeMs: 4,
+      breaches: ["EXPOSURE_LIMIT:2", "EXPOSURE_LIMIT:3", "NAKED_TIME_LIMIT:2", "NAKED_TIME_LIMIT:3"],
+    });
+  });
+
   it("nets to exactly 0.75 after fees and funding, and never lets markout change it", () => {
     // Acceptance arithmetic: buy 1 @100 and sell @101, 0.10 fee per side, 0.05 funding.
     const reconciled = reconcilePnl({

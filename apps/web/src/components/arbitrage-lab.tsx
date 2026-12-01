@@ -90,6 +90,7 @@ const PANELS = ["opportunities", "experiments", "evidence"] as const;
 
 type LoadResult<T> = { data: T } | { error: string };
 type RefreshResult<T> = { refreshToken: number; result: LoadResult<T> };
+type OverviewRead = { refreshToken: number; data: ArbitrageOverview | null; error: string | null };
 type ReportResult = RefreshResult<RunReport> & { runId: string; outcomeId: string };
 
 async function readArbitrageJson<T>(url: string, options: RequestInit, unavailable: string): Promise<T> {
@@ -112,8 +113,7 @@ async function readOverview(signal: AbortSignal): Promise<ArbitrageOverview> {
 export function ArbitrageLab(): React.JSX.Element {
   const copy = useCopy(COPY);
   const [panel, setPanel] = useState("opportunities");
-  const [overview, setOverview] = useState<ArbitrageOverview | null>(null);
-  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [overviewRead, setOverviewRead] = useState<OverviewRead | null>(null);
   const [spreadRead, setSpreadRead] = useState<RefreshResult<ArbitrageOpportunity[]> | null>(null);
   const [reportRead, setReportRead] = useState<ReportResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -129,28 +129,13 @@ export function ArbitrageLab(): React.JSX.Element {
     const controller = new AbortController();
     const { signal } = controller;
     const refresh = async (): Promise<void> => {
-      let next: ArbitrageOverview;
       try {
-        next = await readOverview(signal);
+        const data = await readOverview(signal);
+        if (!signal.aborted) setOverviewRead({ refreshToken, data, error: null });
       } catch (caught) {
-        if (!signal.aborted) setOverviewError(caught instanceof Error ? caught.message : STORE_UNAVAILABLE);
-        return;
+        const error = caught instanceof Error ? caught.message : STORE_UNAVAILABLE;
+        if (!signal.aborted) setOverviewRead((previous) => ({ refreshToken, data: previous?.data ?? null, error }));
       }
-      if (signal.aborted) return;
-      setOverview(next);
-      setOverviewError(null);
-
-      const dataset = next.datasets[0];
-      let result: LoadResult<ArbitrageOpportunity[]>;
-      try {
-        const items = dataset === undefined ? [] : (await readArbitrageJson<{ items: ArbitrageOpportunity[] }>(
-          `/api/arbitrage/opportunities?datasetId=${encodeURIComponent(dataset.datasetId)}`, { signal }, SPREADS_UNAVAILABLE,
-        )).items;
-        result = { data: items };
-      } catch (caught) {
-        result = { error: caught instanceof Error ? caught.message : SPREADS_UNAVAILABLE };
-      }
-      if (!signal.aborted) setSpreadRead({ refreshToken, result });
     };
     void refresh();
     return () => controller.abort();
@@ -162,6 +147,34 @@ export function ArbitrageLab(): React.JSX.Element {
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [reload]);
 
+  const overview = overviewRead?.data ?? null;
+  const overviewError = overviewRead?.error ?? null;
+  const currentOverview = overviewRead?.refreshToken === refreshToken && overviewRead.error === null ? overview : null;
+  const dataset = currentOverview?.datasets[0];
+  const spreads: LoadResult<ArbitrageOpportunity[]> | null = spreadRead?.refreshToken === refreshToken ? spreadRead.result
+    : currentOverview !== null && dataset === undefined ? { data: [] } : null;
+  const datasetId = panel === "opportunities" && (spreads === null || "error" in spreads) ? dataset?.datasetId : undefined;
+
+  useEffect(() => {
+    if (datasetId === undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const readSpreads = async (): Promise<void> => {
+      let result: LoadResult<ArbitrageOpportunity[]>;
+      try {
+        const { items } = await readArbitrageJson<{ items: ArbitrageOpportunity[] }>(
+          `/api/arbitrage/opportunities?datasetId=${encodeURIComponent(datasetId)}`, { signal }, SPREADS_UNAVAILABLE,
+        );
+        result = { data: items };
+      } catch (caught) {
+        result = { error: caught instanceof Error ? caught.message : SPREADS_UNAVAILABLE };
+      }
+      if (!signal.aborted) setSpreadRead({ refreshToken, result });
+    };
+    void readSpreads();
+    return () => controller.abort();
+  }, [datasetId, refreshToken]);
+
   const latestRun = overview?.runs.find((run) => run.hasReport);
   const latestRead = reportRead !== null && reportRead.runId === latestRun?.runId && reportRead.outcomeId === latestRun.outcomeId
     ? reportRead : null;
@@ -170,7 +183,6 @@ export function ArbitrageLab(): React.JSX.Element {
   const shouldReadReport = panel === "evidence" && report === null && reportError === null;
   const runId = shouldReadReport ? latestRun?.runId : undefined;
   const outcomeId = shouldReadReport ? latestRun?.outcomeId : undefined;
-  const spreads = spreadRead?.refreshToken === refreshToken ? spreadRead.result : null;
 
   useEffect(() => {
     if (runId === undefined || outcomeId === undefined) return;

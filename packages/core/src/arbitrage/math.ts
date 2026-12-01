@@ -97,15 +97,34 @@ export function allocateFill(requested: Decimal, available: Decimal): { filled: 
 }
 
 export interface ExecutionCosts { notional: Decimal; fee: Decimal; slippage: Decimal }
-export function executionCosts(price: Decimal, quantity: Decimal, model: Pick<ExecutionModel, "makerFeeRate" | "takerFeeRate" | "slippageRate">, liquidity: "maker" | "taker"): ExecutionCosts {
+type ExecutionRates = Pick<ExecutionModel, "makerFeeRate" | "takerFeeRate" | "slippageRate">;
+export type ParsedExecutionRates = { [Field in keyof ExecutionRates]: Decimal };
+
+function validateExecutionSize(price: Decimal, quantity: Decimal): void {
   arbPositive(price.toString(), "price");
   if (quantity.lte(0)) throw new ArbitrageValidationError("Execution quantity must be positive.");
-  const rate = arbDecimal(liquidity === "maker" ? model.makerFeeRate : model.takerFeeRate, "fee rate");
-  const slippageRate = arbDecimal(model.slippageRate, "slippage rate");
+}
+
+function executionNotional(price: Decimal, quantity: Decimal, rate: Decimal, slippageRate: Decimal): Decimal {
   if (rate.lt(0) || rate.gt(0.1)) throw new ArbitrageValidationError("Fee rate must be within [0, 0.1].");
   if (slippageRate.lt(0) || slippageRate.gt(0.1)) throw new ArbitrageValidationError("Slippage rate must be within [0, 0.1].");
-  const notional = price.times(quantity);
+  return price.times(quantity);
+}
+
+export function executionCosts(price: Decimal, quantity: Decimal, model: ExecutionRates, liquidity: "maker" | "taker"): ExecutionCosts {
+  validateExecutionSize(price, quantity);
+  const rate = arbDecimal(liquidity === "maker" ? model.makerFeeRate : model.takerFeeRate, "fee rate");
+  const slippageRate = arbDecimal(model.slippageRate, "slippage rate");
+  const notional = executionNotional(price, quantity, rate, slippageRate);
   return { notional, fee: notional.times(rate), slippage: liquidity === "taker" ? notional.times(slippageRate) : new ArbDecimal(0) };
+}
+
+/** Fill accounting uses prepared rates and records slippage separately in its report. */
+export function executionFillCosts(price: Decimal, quantity: Decimal, model: ParsedExecutionRates, liquidity: "maker" | "taker"): Pick<ExecutionCosts, "notional" | "fee"> {
+  validateExecutionSize(price, quantity);
+  const rate = liquidity === "maker" ? model.makerFeeRate : model.takerFeeRate;
+  const notional = executionNotional(price, quantity, rate, model.slippageRate);
+  return { notional, fee: notional.times(rate) };
 }
 
 /** Implementation fingerprint of everything that can change a run's arithmetic.

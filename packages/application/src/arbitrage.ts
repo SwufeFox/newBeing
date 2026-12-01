@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { Decimal } from "decimal.js";
 import {
   ArbitrageEngine, arbDecimal, arbString, assertNoFixtureSubstitution, canonicalJson,
@@ -171,11 +171,23 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
   const engine = new ArbitrageEngine({ spec, instruments, events, manifest: dataset.manifest });
   engine.submitBasket(spec.sample.startAt);
 
+  let fillHash: Hash | undefined;
+  let hashedFills = 0;
+  function compactCheckpoint(): RunCheckpoint {
+    const hash = fillHash ??= createHash("sha256").update("newbeing-arbitrage-fills-v2\n");
+    const { fills } = engine.state;
+    // Fills append in replay order. Each checkpoint extends the same prefix digest.
+    for (; hashedFills < fills.length; hashedFills++) {
+      hash.update(canonicalJson(fills[hashedFills]!)).update("\n");
+    }
+    return engine.checkpoint({ count: hashedFills, sha256: hash.copy().digest("hex") });
+  }
+
   let startIndex = 0;
   if (options.resume) {
     const checkpoint = getRunCheckpoint(spec.specId);
     if (!checkpoint) throw new ResearchError("No resumable checkpoint exists for this experiment.", 404);
-    startIndex = replayToCheckpoint(engine, events, checkpoint);
+    startIndex = replayToCheckpoint(engine, events, checkpoint, compactCheckpoint);
   }
 
   let applied = 0;
@@ -183,15 +195,13 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
     engine.state.cursor = index;
     engine.apply(events[index]!);
     applied += 1;
-    if (options.checkpointEvery !== undefined && applied % options.checkpointEvery === 0) {
-      const checkpoint = engine.checkpoint();
+    const stopping = options.stopAfterEvents !== undefined && applied >= options.stopAfterEvents;
+    if (stopping || (options.checkpointEvery !== undefined && applied % options.checkpointEvery === 0)) {
+      const checkpoint = compactCheckpoint();
       saveRunCheckpoint(checkpoint);
       options.onCheckpoint?.(checkpoint);
     }
-    if (options.stopAfterEvents !== undefined && applied >= options.stopAfterEvents) {
-      const checkpoint = engine.checkpoint();
-      saveRunCheckpoint(checkpoint);
-      options.onCheckpoint?.(checkpoint);
+    if (stopping) {
       throw new ResearchError(`Event budget reached after ${applied} events; the run is checkpointed and can resume.`, 409, {
         code: "ARBITRAGE_EVENT_BUDGET_REACHED",
         nextAction: "Resume the run, or raise the event budget for this spec.",
@@ -216,15 +226,22 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
 
 /** Rebuild engine state from a prefix and verify it equals the stored checkpoint.
  *  Anything else means the checkpoint belongs to different inputs. */
-function replayToCheckpoint(engine: ArbitrageEngine, events: readonly MarketEvent[], checkpoint: RunCheckpoint): number {
+function replayToCheckpoint(
+  engine: ArbitrageEngine,
+  events: readonly MarketEvent[],
+  checkpoint: RunCheckpoint,
+  compactCheckpoint: () => RunCheckpoint,
+): number {
   const cursor = checkpoint.eventCursor === null ? -1 : Number(checkpoint.eventCursor);
   if (!Number.isInteger(cursor) || cursor < -1 || cursor >= events.length) throw new ResearchError("Stored checkpoint cursor is outside the frozen dataset.", 422);
   for (let index = 0; index <= cursor; index++) {
     engine.state.cursor = index;
     engine.apply(events[index]!);
   }
-  const rebuilt = engine.checkpoint();
-  if (rebuilt.state !== checkpoint.state || rebuilt.ledger !== checkpoint.ledger) {
+  const rebuilt = checkpoint.format === 2 ? compactCheckpoint() : engine.checkpoint();
+  if (rebuilt.format !== checkpoint.format || rebuilt.specId !== checkpoint.specId || rebuilt.runId !== checkpoint.runId ||
+    rebuilt.eventCursor !== checkpoint.eventCursor || rebuilt.updatedAt !== checkpoint.updatedAt ||
+    rebuilt.state !== checkpoint.state || rebuilt.ledger !== checkpoint.ledger || rebuilt.pendingOrders !== checkpoint.pendingOrders) {
     throw new ResearchError("Replayed prefix does not match the stored checkpoint; refusing to resume and re-apply fills.", 409, {
       code: "ARBITRAGE_CHECKPOINT_MISMATCH",
       nextAction: "Start a new run from the frozen spec instead of resuming this checkpoint.",

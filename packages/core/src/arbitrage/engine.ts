@@ -1,6 +1,6 @@
 import { Decimal } from "decimal.js";
 import { canonicalJson } from "../canonical.js";
-import { ARB_PRECISION, arbDecimal, arbString, executionCosts, ArbitrageValidationError } from "./math.js";
+import { ARB_PRECISION, arbDecimal, arbString, executionFillCosts, ArbitrageValidationError, type ParsedExecutionRates } from "./math.js";
 import type {
   AccountLedger, BookLevel, EventDatasetManifest, ExperimentSpec, InstrumentSpecVersion,
   LegExecutionReport, MarketEvent, MarkoutSample, PnlReconciliation, Provenance,
@@ -122,6 +122,12 @@ export class ArbitrageEngine {
   readonly state: EngineState;
   private readonly instruments: Readonly<Record<string, InstrumentSpecVersion>>;
   private readonly manifest: EventDatasetManifest | undefined;
+  private readonly legQuantities = new Map<string, Decimal>();
+  private readonly fillSteps = new Map<string, Decimal>();
+  private readonly multipliers = new Map<string, Decimal>();
+  private readonly executionRates: ParsedExecutionRates;
+  private exposureLimit: Decimal | undefined;
+  private exposure: Decimal | undefined;
 
   constructor(input: EngineInput) {
     this.instruments = input.instruments;
@@ -160,10 +166,10 @@ export class ArbitrageEngine {
       pendingMarkouts: [],
       eventsSeen: 0,
     };
-    this.validate();
+    this.executionRates = this.validate();
   }
 
-  private validate(): void {
+  private validate(): ParsedExecutionRates {
     const { spec } = this.state;
     // A spec normally carries its instrument references. When the caller supplies the
     // bound instruments directly (tests, in-memory replay), derive the references from
@@ -179,10 +185,9 @@ export class ArbitrageEngine {
       if (!ref.contentHash) throw new ArbitrageValidationError(`Instrument spec ${ref.key} carries no content hash.`);
     }
     if (spec.basket.legs.length < 2) throw new ArbitrageValidationError("A basket needs at least two legs; a single leg is not an arbitrage.");
-    const ids = new Set<string>();
+    const lotRules = new Map<string, { minimum: Decimal; step: Decimal }>();
     for (const leg of spec.basket.legs) {
-      if (ids.has(leg.clientOrderId)) throw new ArbitrageValidationError("Basket leg IDs must be unique.");
-      ids.add(leg.clientOrderId);
+      if (this.legQuantities.has(leg.clientOrderId)) throw new ArbitrageValidationError("Basket leg IDs must be unique.");
       const instrument = this.instruments[leg.instrumentKey];
       if (!instrument) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} references an unknown instrument.`);
       if (instrument.venue !== this.account(leg.account)?.venue) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} trades in an account at another venue; cross-venue settlement is never assumed.`);
@@ -191,14 +196,20 @@ export class ArbitrageEngine {
       if (account.currency !== instrument.settlementCurrency) throw new ArbitrageValidationError(`Account ${leg.account} holds ${account.currency} but ${instrument.key} settles in ${instrument.settlementCurrency}; no FX is assumed.`);
       if (leg.orderType === "limit" && leg.limitPrice === null) throw new ArbitrageValidationError(`Limit leg ${leg.clientOrderId} needs a limit price.`);
       if (leg.postOnly && leg.orderType !== "limit") throw new ArbitrageValidationError("Post-only requires a limit order.");
-      arbDecimal(leg.quantity, "leg quantity");
+      const size = arbDecimal(leg.quantity, "leg quantity");
       // Lot rules are part of the instrument, not the strategy: a size below the
       // venue minimum cannot be placed, so freezing it is an input error.
-      const minimum = arbDecimal(instrument.minimumQuantity, "minimum quantity");
-      const size = arbDecimal(leg.quantity, "leg quantity");
+      const rules = lotRules.get(leg.instrumentKey);
+      const minimum = rules?.minimum ?? arbDecimal(instrument.minimumQuantity, "minimum quantity");
       if (size.lt(minimum)) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} requests ${leg.quantity} but ${instrument.key} trades in increments of at least ${instrument.minimumQuantity}.`);
-      const step = arbDecimal(instrument.quantityStep, "quantity step");
-      if (!step.isZero() && !size.mod(step).isZero()) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} is not a multiple of ${instrument.key}'s quantity step ${instrument.quantityStep}.`);
+      const step = rules?.step ?? arbDecimal(instrument.quantityStep, "quantity step");
+      const zeroStep = step.isZero();
+      if (!zeroStep && !size.mod(step).isZero()) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} is not a multiple of ${instrument.key}'s quantity step ${instrument.quantityStep}.`);
+      if (!rules) {
+        lotRules.set(leg.instrumentKey, { minimum, step });
+        this.fillSteps.set(leg.instrumentKey, zeroStep ? SMALLEST_FILL_STEP : step);
+      }
+      this.legQuantities.set(leg.clientOrderId, size);
     }
     const currencies = new Set(spec.capital.map((allocation) => allocation.currency));
     if (currencies.size > 1 && spec.evidence.fx !== "observed") {
@@ -207,10 +218,13 @@ export class ArbitrageEngine {
     if (spec.basket.policy.failurePolicy === "unwind-unhedged" && spec.basket.policy.remediationPriceLimit === null) {
       throw new ArbitrageValidationError("Unwind remediation requires an explicit remediation price limit.");
     }
-    arbDecimal(spec.execution.makerFeeRate, "maker fee");
-    arbDecimal(spec.execution.takerFeeRate, "taker fee");
-    arbDecimal(spec.execution.slippageRate, "slippage");
+    const rates = {
+      makerFeeRate: arbDecimal(spec.execution.makerFeeRate, "maker fee"),
+      takerFeeRate: arbDecimal(spec.execution.takerFeeRate, "taker fee"),
+      slippageRate: arbDecimal(spec.execution.slippageRate, "slippage"),
+    };
     if (spec.sample.endAt <= spec.sample.startAt) throw new ArbitrageValidationError("Sample range must be non-empty.");
+    return rates;
   }
 
   private account(id: string): EngineAccountState | undefined {
@@ -223,11 +237,18 @@ export class ArbitrageEngine {
     return instrument;
   }
 
+  private multiplier(instrumentKey: string): Decimal {
+    const cached = this.multipliers.get(instrumentKey);
+    if (cached !== undefined) return cached;
+    const multiplier = arbDecimal(this.instrument(instrumentKey).contractMultiplier, "multiplier");
+    this.multipliers.set(instrumentKey, multiplier);
+    return multiplier;
+  }
+
   submitBasket(at: number): void {
     const { spec } = this.state;
     for (const leg of spec.basket.legs) {
-      const instrument = this.instrument(leg.instrumentKey);
-      const quantity = arbDecimal(leg.quantity, "leg quantity");
+      const quantity = this.legQuantities.get(leg.clientOrderId)!;
       const limitPrice = leg.limitPrice === null ? null : arbDecimal(leg.limitPrice, "limit price");
       const reference = limitPrice ?? this.marketPrice(leg.instrumentKey);
       this.state.orders.push({
@@ -237,11 +258,12 @@ export class ArbitrageEngine {
         status: "pending", reasons: [], fees: ZERO, lateReports: 0, queueAhead: ZERO,
         activated: false, remediation: false,
       });
+      if (spec.basket.policy.countPendingExposure) this.exposure = undefined;
       // An unconfirmed order already commits capital in its own account, so no other
       // leg can spend it and a failed leg leaves a visible shortfall.
       if (leg.side === "buy") {
         const account = this.account(leg.account)!;
-        account.reserved = account.reserved.plus(reference.times(quantity).times(arbDecimal(instrument.contractMultiplier, "multiplier")));
+        account.reserved = account.reserved.plus(reference.times(quantity).times(this.multiplier(leg.instrumentKey)));
       }
     }
     this.refreshExposure(at);
@@ -369,6 +391,7 @@ export class ArbitrageEngine {
           }
           if (order.postOnly && this.crossesMarket(order)) {
             order.status = "rejected";
+            if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
             order.reasons.push("POST_ONLY_WOULD_CROSS");
             this.releaseReserve(order);
             continue;
@@ -458,12 +481,11 @@ export class ArbitrageEngine {
     if (quantity.lte(0)) return ZERO;
     const account = this.account(order.account)!;
     const instrument = this.instrument(order.instrumentKey);
-    const step = arbDecimal(instrument.quantityStep, "quantity step");
-    const fillStep = step.isZero() ? SMALLEST_FILL_STEP : step;
+    const fillStep = this.fillSteps.get(order.instrumentKey)!;
     quantity = quantity.minus(quantity.mod(fillStep));
     if (quantity.lte(0)) return ZERO;
-    const multiplier = arbDecimal(instrument.contractMultiplier, "multiplier");
-    const unitCosts = executionCosts(price, multiplier, this.state.spec.execution, liquidity);
+    const multiplier = this.multiplier(order.instrumentKey);
+    const unitCosts = executionFillCosts(price, multiplier, this.executionRates, liquidity);
     const spot = instrument.marketType === "spot";
     if (spot && order.side === "buy") {
       const costPerUnit = unitCosts.notional.plus(unitCosts.fee);
@@ -474,7 +496,10 @@ export class ArbitrageEngine {
           this.state.breaches.add(`INSUFFICIENT_ACCOUNT_CASH:${order.clientOrderId}`);
           if (!order.reasons.includes("INSUFFICIENT_ACCOUNT_CASH")) order.reasons.push("INSUFFICIENT_ACCOUNT_CASH");
           this.releaseReserve(order);
-          if (order.filled.isZero()) order.status = "rejected";
+          if (order.filled.isZero()) {
+            order.status = "rejected";
+            if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
+          }
           return ZERO;
         }
       }
@@ -516,6 +541,7 @@ export class ArbitrageEngine {
     if (order.filled.eq(order.quantity)) this.releaseReserve(order);
     if (after.isZero()) account.positions.delete(order.instrumentKey);
     else account.positions.set(order.instrumentKey, position);
+    this.exposure = undefined;
     // A fill that lands after a cancel request but before its effective time is a
     // genuine late report: keep it and count it instead of discarding the fill.
     if (order.cancelRequestedAt !== null && (order.cancelAt === null || at < order.cancelAt)) order.lateReports += 1;
@@ -531,9 +557,8 @@ export class ArbitrageEngine {
   }
 
   private reservedFor(order: WorkingOrder): Decimal {
-    const instrument = this.instrument(order.instrumentKey);
     const price = order.limitPrice ?? this.state.marks[order.instrumentKey] ?? ZERO;
-    return price.times(order.quantity).times(arbDecimal(instrument.contractMultiplier, "multiplier"));
+    return price.times(order.quantity).times(this.multiplier(order.instrumentKey));
   }
 
   private releaseReserve(order: WorkingOrder): void {
@@ -547,6 +572,7 @@ export class ArbitrageEngine {
       if (order.cancelAt === null || at < order.cancelAt) continue;
       if (order.status !== "pending" && order.status !== "partially-filled") continue;
       order.status = "cancelled";
+      if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
       order.reasons.push("CANCELLED_AFTER_DELAY");
       this.releaseReserve(order);
     }
@@ -575,10 +601,11 @@ export class ArbitrageEngine {
         reasons: [policy.failurePolicy === "unwind-unhedged" ? "UNWIND" : "REMEDIATION"],
         fees: ZERO, lateReports: 0, queueAhead: ZERO, activated: false, remediation: true,
       });
+      if (policy.countPendingExposure) this.exposure = undefined;
     }
   }
 
-  private refreshExposure(at: number): void {
+  private calculateExposure(): Decimal {
     let total = ZERO;
     for (const account of this.state.accounts) {
       for (const position of account.positions.values()) total = total.plus(position.quantity.times(position.multiplier).abs());
@@ -588,13 +615,23 @@ export class ArbitrageEngine {
     if (this.state.spec.basket.policy.countPendingExposure) {
       for (const order of this.state.orders) {
         if (order.status !== "pending" && order.status !== "partially-filled") continue;
-        const multiplier = arbDecimal(this.instrument(order.instrumentKey).contractMultiplier, "multiplier");
-        total = total.plus(order.quantity.minus(order.filled).times(multiplier));
+        total = total.plus(order.quantity.minus(order.filled).times(this.multiplier(order.instrumentKey)));
       }
     }
-    this.state.maxUnhedgedExposure = Decimal.max(this.state.maxUnhedgedExposure, total);
+    return total;
+  }
+
+  private refreshExposure(at: number): void {
     const policy = this.state.spec.basket.policy;
-    if (total.gt(arbDecimal(policy.maxUnhedgedExposure, "max unhedged exposure"))) this.state.breaches.add(`EXPOSURE_LIMIT:${arbString(total)}`);
+    let total = this.exposure;
+    if (total === undefined) {
+      // Rebuild in account, position and order iteration order to keep Decimal rounding stable.
+      total = this.calculateExposure();
+      this.state.maxUnhedgedExposure = Decimal.max(this.state.maxUnhedgedExposure, total);
+      const limit = this.exposureLimit ??= arbDecimal(policy.maxUnhedgedExposure, "max unhedged exposure");
+      if (total.gt(limit)) this.state.breaches.add(`EXPOSURE_LIMIT:${arbString(total)}`);
+      this.exposure = total;
+    }
     if (total.isZero()) {
       if (this.state.unhedgedSince !== null) {
         this.state.maxNakedTimeMs = Math.max(this.state.maxNakedTimeMs, at - this.state.unhedgedSince);
@@ -640,7 +677,9 @@ export class ArbitrageEngine {
       const position = account.positions.get(instrument.key);
       if (!position) continue;
       // A split/rebase restates units; the economic position is unchanged.
-      position.quantity = position.quantity.div(ratio);
+      const quantity = position.quantity.div(ratio);
+      if (!quantity.eq(position.quantity)) this.exposure = undefined;
+      position.quantity = quantity;
       position.averageEntry = position.averageEntry.times(ratio);
     }
   }
@@ -660,6 +699,7 @@ export class ArbitrageEngine {
       account.cash = account.cash.plus(cash);
       account.realized = account.realized.plus(realized);
       account.positions.delete(event.instrumentKey);
+      this.exposure = undefined;
     }
   }
 
@@ -686,6 +726,8 @@ export class ArbitrageEngine {
 
   /** Finish the run under the declared terminal policy, then report. */
   finish(at: number): RunReport {
+    // Final reporting also covers changes to the exposed working orders.
+    this.exposure = undefined;
     this.remediate(at);
     this.matureMarkouts(at);
     if (this.state.spec.terminalPolicy === "close-at-last-event") this.closeOpenPositions(at);
@@ -702,7 +744,7 @@ export class ArbitrageEngine {
         if (!mark) { this.state.breaches.add(`MISSING_MARK_FOR_TERMINAL_CLOSE:${position.instrumentKey}`); continue; }
         const side: "buy" | "sell" = position.quantity.gt(0) ? "sell" : "buy";
         const quantity = position.quantity.abs();
-        const costs = executionCosts(mark, quantity.times(position.multiplier), this.state.spec.execution, "taker");
+        const costs = executionFillCosts(mark, quantity.times(position.multiplier), this.executionRates, "taker");
         const direction = position.quantity.gt(0) ? 1 : -1;
         const realized = mark.minus(position.averageEntry).times(quantity).times(position.multiplier).times(direction);
         account.realized = account.realized.plus(realized);
@@ -775,7 +817,7 @@ export class ArbitrageEngine {
     }
     for (const fill of this.state.fills) {
       if (fill.liquidity !== "taker") continue;
-      slippage = slippage.plus(arbDecimal(fill.price, "price").times(arbDecimal(fill.quantity, "quantity")).times(arbDecimal(spec.execution.slippageRate, "slippage")));
+      slippage = slippage.plus(arbDecimal(fill.price, "price").times(arbDecimal(fill.quantity, "quantity")).times(this.executionRates.slippageRate));
     }
     const residual: Record<string, string> = {};
     for (const [underlying, value] of exposure) residual[underlying] = arbString(value);
@@ -894,7 +936,7 @@ export class ArbitrageEngine {
   }
 
   /** Serialize resumable state: a checkpoint restores to this exact prefix. */
-  checkpoint(): RunCheckpoint {
+  checkpoint(fillHistory?: { count: number; sha256: string }): RunCheckpoint {
     const accounts = this.state.accounts.map((account) => ({
       ...account,
       cash: arbString(account.cash), reserved: arbString(account.reserved), realized: arbString(account.realized),
@@ -904,7 +946,7 @@ export class ArbitrageEngine {
       })),
       margin: account.margin === null ? null : { required: arbString(account.margin.required), provided: arbString(account.margin.provided) },
     }));
-    return {
+    const checkpoint: RunCheckpoint = {
       runId: this.state.spec.specId,
       specId: this.state.spec.specId,
       eventCursor: this.state.cursor >= 0 ? String(this.state.cursor) : null,
@@ -916,7 +958,7 @@ export class ArbitrageEngine {
           quantity: arbString(order.quantity), filled: arbString(order.filled), fees: arbString(order.fees),
           queueAhead: arbString(order.queueAhead), limitPrice: order.limitPrice === null ? null : arbString(order.limitPrice),
         })),
-        fills: this.state.fills,
+        fills: fillHistory ?? this.state.fills,
         fundingApplied: [...this.state.fundingApplied].sort(),
         settlementApplied: [...this.state.settlementApplied].sort(),
         maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure),
@@ -931,6 +973,8 @@ export class ArbitrageEngine {
       pendingOrders: canonicalJson(this.state.orders.filter((order) => order.status === "pending" || order.status === "partially-filled").map((order) => order.clientOrderId).sort()),
       updatedAt: new Date(this.state.lastObservedAt).toISOString(),
     };
+    if (fillHistory !== undefined) checkpoint.format = 2;
+    return checkpoint;
   }
 
   /** Deterministic replay of a prefix: identical inputs produce an identical checkpoint. */

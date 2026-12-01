@@ -7,6 +7,9 @@ import { canonicalJson } from "@newbeing/core";
 /** Directories whose executable code can change an arbitrage result. */
 const HASHED_PACKAGES = ["@newbeing/core", "@newbeing/application"] as const;
 
+interface CompiledModule { name: string; bytes: Buffer }
+let previousBuild: { modules: CompiledModule[]; hash: string } | undefined;
+
 /** Resolve the package directory, not its entry directory: `exports.import` points at
  *  `dist/index.js`, while the modules to hash live in `dist/` and its subdirectories. */
 function resolvePackageRoot(specifier: string): string | undefined {
@@ -39,8 +42,7 @@ function collectModules(directory: string): string[] {
  * can state exactly which modules were bound.
  */
 export function arbitrageImplementationHash(): { hash: string; components: string[] } {
-  const hash = createHash("sha256");
-  const components: string[] = [];
+  const modules: CompiledModule[] = [];
   for (const specifier of HASHED_PACKAGES) {
     const root = resolvePackageRoot(specifier);
     if (!root) throw new Error(`Executable artifact for ${specifier} is unavailable; a run cannot be reproduced without it.`);
@@ -48,12 +50,24 @@ export function arbitrageImplementationHash(): { hash: string; components: strin
     if (!existsSync(dist)) throw new Error(`Built artifact for ${specifier} is missing; run pnpm build:packages.`);
     for (const file of collectModules(dist)) {
       const relative = `${specifier}/${path.relative(root, file).split(path.sep).join("/")}`;
-      components.push(relative);
-      hash.update(canonicalJson([relative, readFileSync(file, "utf8")]));
+      modules.push({ name: relative, bytes: readFileSync(file) });
     }
   }
-  if (components.length === 0) throw new Error("No executable modules were found to fingerprint.");
-  return { hash: hash.digest("hex"), components };
+  if (modules.length === 0) throw new Error("No executable modules were found to fingerprint.");
+  const components = modules.map(({ name }) => name);
+  const previous = previousBuild;
+  // A byte comparison catches a same-length rewrite and preserves drift checks on
+  // every call. Cache one build so only changed content needs canonical encoding.
+  if (previous?.modules.length === modules.length && modules.every(({ name, bytes }, index) => {
+    const saved = previous.modules[index]!;
+    return saved.name === name && saved.bytes.equals(bytes);
+  })) return { hash: previous.hash, components };
+
+  const digest = createHash("sha256");
+  for (const { name, bytes } of modules) digest.update(canonicalJson([name, bytes.toString("utf8")]));
+  const hash = digest.digest("hex");
+  previousBuild = { modules, hash };
+  return { hash, components };
 }
 
 /** Stable digest of an arbitrary immutable input (dataset manifest, rule source text). */

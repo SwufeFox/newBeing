@@ -1,4 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { randomUUID } from "node:crypto";
+import { expect, test, type APIRequestContext } from "@playwright/test";
+import type { MarketEvent } from "@newbeing/core";
 
 /**
  * Arbitrage Lab browser contract. Runs against the real app with an isolated data
@@ -6,11 +8,25 @@ import { expect, test } from "@playwright/test";
  * the UI calls, then checks the three decision views and narrow-screen behaviour.
  */
 const T0 = 1_760_000_000_000;
+const SPOT_KEY = "binance:BTCUSDT";
+const PERP_KEY = "okx:BTC-USDT-SWAP";
 
 // `use.extraHTTPHeaders` sends the same-host Origin the loopback guard requires.
 const json = { "Content-Type": "application/json" };
 
-async function seed(request: import("@playwright/test").APIRequestContext): Promise<string> {
+const recordedEvent = (id: string, instrumentKey: string, venue: MarketEvent["venue"], observedAt: number, payload: MarketEvent["payload"]): MarketEvent => ({
+  id, kind: payload.kind, instrumentKey, venue, exchangeTime: observedAt, observedAt,
+  timePrecisionMs: 1, sequence: null, collectorVersion: "e2e/1.0.0",
+  provenance: "test-fixture", quality: "ok", payload,
+});
+
+async function importDataset(request: APIRequestContext, events: MarketEvent[]): Promise<string> {
+  const response = await request.post("/api/arbitrage/datasets", { headers: json, data: { events } });
+  expect(response.status(), await response.text()).toBe(201);
+  return (await response.json() as { manifest: { datasetId: string } }).manifest.datasetId;
+}
+
+async function seed(request: APIRequestContext): Promise<string> {
   const rule = (key: string, productId: string, venue: "binance" | "okx", extra: Record<string, unknown>) => ({
     key, venue, productId, version: 1, underlying: "BTC", quoteCurrency: "USDT", settlementCurrency: "USDT",
     marginCurrency: null, quantityUnit: "contract", contractMultiplier: "1", quantityStep: "1", priceTick: "0.1",
@@ -18,41 +34,36 @@ async function seed(request: import("@playwright/test").APIRequestContext): Prom
     source: { uri: "https://example.invalid/rules", publishedAt: null, observedAt: T0, rawHash: "c".repeat(64), confirmation: "confirmed" },
     effectiveAt: T0, supersededAt: null, ...extra,
   });
-  const spot = rule("binance:BTCUSDT", "BTCUSDT", "binance", { marketType: "spot", quantityUnit: "base" });
-  const perp = rule("okx:BTC-USDT-SWAP", "BTC-USDT-SWAP", "okx", {});
+  const spot = rule(SPOT_KEY, "BTCUSDT", "binance", { marketType: "spot", quantityUnit: "base" });
+  const perp = rule(PERP_KEY, "BTC-USDT-SWAP", "okx", {});
   for (const spec of [spot, perp]) {
     const response = await request.post("/api/arbitrage/instruments", { data: spec, headers: json });
     expect(response.status(), await response.text()).toBeLessThan(300);
   }
-  const event = (id: string, instrumentKey: string, venue: "binance" | "okx", observedAt: number, payload: Record<string, unknown>) => ({
-    id, kind: payload.kind, instrumentKey, venue, exchangeTime: observedAt, observedAt,
-    timePrecisionMs: 1, sequence: null, collectorVersion: "e2e/1.0.0",
-    provenance: "test-fixture", quality: "ok", payload,
-  });
-  const importResponse = await request.post("/api/arbitrage/datasets", {
-    headers: json,
-    data: {
-      events: [
-        event("e1", spot.key, "binance", T0, { kind: "book-snapshot", bids: [{ price: "99.9", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
-        event("e2", perp.key, "okx", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "50" }], asks: [{ price: "102", quantity: "50" }] }),
-        event("e3", spot.key, "binance", T0 + 60_000, { kind: "mark", price: "101" }),
-        event("e4", perp.key, "okx", T0 + 60_000, { kind: "mark", price: "101" }),
-        event("e5", spot.key, "binance", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101", quantity: "5" }], asks: [{ price: "101.1", quantity: "5" }] }),
-        event("e6", perp.key, "okx", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101.1", quantity: "50" }], asks: [{ price: "101.2", quantity: "50" }] }),
-      ],
-    },
-  });
-  expect(importResponse.status(), await importResponse.text()).toBe(201);
-  const datasetId = (await importResponse.json() as { manifest: { datasetId: string } }).manifest.datasetId;
+  const datasetId = await importDataset(request, [
+    recordedEvent("e1", spot.key, "binance", T0, { kind: "book-snapshot", bids: [{ price: "99.9", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
+    recordedEvent("e2", perp.key, "okx", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "50" }], asks: [{ price: "102", quantity: "50" }] }),
+    recordedEvent("e3", spot.key, "binance", T0 + 60_000, { kind: "mark", price: "101" }),
+    recordedEvent("e4", perp.key, "okx", T0 + 60_000, { kind: "mark", price: "101" }),
+    recordedEvent("e5", spot.key, "binance", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101", quantity: "5" }], asks: [{ price: "101.1", quantity: "5" }] }),
+    recordedEvent("e6", perp.key, "okx", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101.1", quantity: "50" }], asks: [{ price: "101.2", quantity: "50" }] }),
+  ]);
+  const specId = await freezeExperiment(request, datasetId);
+  const runResponse = await request.post("/api/arbitrage/runs", { data: { specId }, headers: json });
+  expect(runResponse.status(), await runResponse.text()).toBe(201);
+  return specId;
+}
+
+async function freezeExperiment(request: APIRequestContext, datasetId: string): Promise<string> {
   const frozen = await request.post("/api/arbitrage/experiments", {
     headers: json,
     data: {
       hypothesis: "E2E: recorded perpetual premium over spot exceeds the round-trip cost.",
       datasetId,
-      instrumentKeys: [spot.key, perp.key],
+      instrumentKeys: [SPOT_KEY, PERP_KEY],
       legs: [
-        { clientOrderId: "spot", account: "cash", instrumentKey: spot.key, side: "buy", quantity: "1", orderType: "market", limitPrice: null, postOnly: false },
-        { clientOrderId: "perp", account: "margin", instrumentKey: perp.key, side: "sell", quantity: "100", orderType: "market", limitPrice: null, postOnly: false },
+        { clientOrderId: "spot", account: "cash", instrumentKey: SPOT_KEY, side: "buy", quantity: "1", orderType: "market", limitPrice: null, postOnly: false },
+        { clientOrderId: "perp", account: "margin", instrumentKey: PERP_KEY, side: "sell", quantity: "100", orderType: "market", limitPrice: null, postOnly: false },
       ],
       policy: { maxUnhedgedExposure: "10", maxNakedTimeMs: 60_000, countPendingExposure: true, failurePolicy: "hold-and-flag", remediationPriceLimit: null, exitPriceLimit: null },
       execution: { id: "e2e", version: "1", orderDelayMs: 0, cancelDelayMs: 0, queueModel: "trade-through", depthShare: null, makerFeeRate: "0", takerFeeRate: "0.001", slippageRate: "0" },
@@ -68,19 +79,18 @@ async function seed(request: import("@playwright/test").APIRequestContext): Prom
     },
   });
   expect(frozen.status(), await frozen.text()).toBe(201);
-  const specId = (await frozen.json() as { spec: { specId: string } }).spec.specId;
-  const runResponse = await request.post("/api/arbitrage/runs", { data: { specId }, headers: json });
-  expect(runResponse.status(), await runResponse.text()).toBe(201);
-  return specId;
+  return (await frozen.json() as { spec: { specId: string } }).spec.specId;
 }
 
 test.describe("Arbitrage Lab", () => {
-  test("opens run evidence on demand and preserves it after an action failure", async ({ page, request }) => {
+  test("loads spreads and run evidence on demand, including after refresh", async ({ page, request }) => {
     const specId = await seed(request);
     let reportReads = 0;
+    const opportunityReads: Array<string | null> = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
       if (url.pathname === "/api/arbitrage/runs" && url.searchParams.has("runId")) reportReads++;
+      if (url.pathname === "/api/arbitrage/opportunities") opportunityReads.push(url.searchParams.get("datasetId"));
     });
     await page.goto("/arbitrage", { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: "Arbitrage Lab" })).toBeVisible({ timeout: 60_000 });
@@ -95,6 +105,7 @@ test.describe("Arbitrage Lab", () => {
     await expect(opportunities).toHaveAttribute("aria-selected", "true");
     await expect(opportunitiesPanel.getByRole("heading", { name: "Recorded cross-venue spread" })).toBeVisible();
     await expect(opportunitiesPanel.getByText("Fees not applied").first()).toBeVisible();
+    expect(opportunityReads).toHaveLength(1);
 
     await opportunities.focus();
     await page.keyboard.press("ArrowRight");
@@ -127,21 +138,28 @@ test.describe("Arbitrage Lab", () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await opportunities.click();
     await expect(opportunitiesPanel.getByText("Fees not applied").first()).toBeVisible();
+    expect(opportunityReads).toHaveLength(1);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(2);
 
     const spreadsUnavailable = "Recorded opportunities are temporarily unavailable.";
     await page.route((url) => url.pathname === "/api/arbitrage/opportunities", (route) => route.fulfill({
       status: 503, json: { error: spreadsUnavailable },
     }), { times: 1 });
-    await page.getByRole("button", { name: "Refresh" }).click();
+    const refresh = page.getByRole("button", { name: "Refresh" });
+    await refresh.click();
     await expect(opportunitiesPanel.getByRole("alert")).toHaveText(spreadsUnavailable);
     await expect(opportunitiesPanel.getByText("No recorded book for this pair.")).toHaveCount(0);
+    expect(opportunityReads).toHaveLength(2);
     await expect(runError).toBeVisible();
 
     await experiments.click();
     const runResponse = page.waitForResponse((response) =>
       new URL(response.url()).pathname === "/api/arbitrage/runs" && response.request().method() === "POST",
     );
+    const runOverview = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/arbitrage/runs" && !url.search && response.request().method() === "GET";
+    });
     await experiment.getByRole("button", { name: "Run frozen experiment" }).click();
     expect((await runResponse).status()).toBe(201);
     await expect(evidence).toBeFocused();
@@ -149,7 +167,30 @@ test.describe("Arbitrage Lab", () => {
     await expect(evidencePanel.getByRole("status")).toContainText("Reconciled");
     await expect(runError).toHaveCount(0);
     expect(reportReads).toBe(1);
+    expect((await runOverview).status()).toBe(200);
     await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(2);
+
+    const recordedAt = T0 + 120_000;
+    const datasetId = await importDataset(request, [
+      recordedEvent(randomUUID(), SPOT_KEY, "binance", recordedAt, { kind: "book-snapshot", bids: [{ price: "99", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
+      recordedEvent(randomUUID(), PERP_KEY, "okx", recordedAt + 1, { kind: "book-snapshot", bids: [{ price: "107", quantity: "50" }], asks: [{ price: "108", quantity: "50" }] }),
+    ]);
+    const newSpecId = await freezeExperiment(request, datasetId);
+    const refreshedDatasets = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/arbitrage/datasets" && response.request().method() === "GET",
+    );
+    await refresh.click();
+    expect((await refreshedDatasets).status()).toBe(200);
+    await expect(evidence).toHaveAttribute("aria-selected", "true");
+    await experiments.click();
+    // The newly frozen experiment proves the refreshed overview is rendered.
+    await expect(experimentsPanel.getByRole("listitem").filter({ hasText: newSpecId.slice(0, 20) })).toBeVisible();
+    expect(opportunityReads).toHaveLength(2);
+    expect(reportReads).toBe(1);
+
+    await opportunities.click();
+    await expect(opportunitiesPanel.getByRole("cell", { name: "+7", exact: true })).toBeVisible();
+    expect(opportunityReads.slice(2)).toEqual([datasetId]);
   });
 
   test("keeps the lab out of the shell views and available from navigation", async ({ page }) => {

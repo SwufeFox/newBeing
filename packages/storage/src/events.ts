@@ -12,6 +12,8 @@ import { eventDatasets } from "./schema.js";
 export const EVENT_DATASET_FORMAT = "newbeing-events-v1";
 export const EVENTS_PER_CHUNK = 2_000;
 const MAX_CHUNK_BYTES = 8_000_000;
+const MAX_CACHED_DATASETS = 4;
+const MAX_CACHED_DATASET_BYTES = 16 * 1024 * 1024;
 const EVENT_CHUNK_FORMAT = "newbeing-events-chunk-v1";
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -98,15 +100,19 @@ function readBytes(filename: string): Buffer {
   return readFileSync(filename);
 }
 
-function readManifest(datasetId: string) {
-  const bytes = readBytes(manifestPath(datasetId));
-  const text = utf8.decode(bytes);
+function parseManifest(datasetId: string, text: string): EventDatasetManifest {
   const manifest = JSON.parse(text) as EventDatasetManifest;
   if (manifest?.format !== EVENT_DATASET_FORMAT || manifest.datasetId !== datasetId) throw new Error("Event manifest identity mismatch.");
   if (!Array.isArray(manifest.chunks) || manifest.chunks.length === 0 || typeof manifest.createdAt !== "string") {
     throw new Error("Invalid event manifest.");
   }
-  return { manifest, text, byteLength: bytes.length };
+  return manifest;
+}
+
+function readManifest(datasetId: string) {
+  const bytes = readBytes(manifestPath(datasetId));
+  const text = utf8.decode(bytes);
+  return { manifest: parseManifest(datasetId, text), text, byteLength: bytes.length };
 }
 
 function verifyManifest(text: string, expected: EventDatasetManifest): void {
@@ -197,24 +203,75 @@ export function saveEventDataset(events: readonly MarketEvent[], options: { crea
   });
 }
 
-export function loadEventDataset(datasetId: string): { manifest: EventDatasetManifest; events: MarketEvent[] } {
-  const { manifest, events, byteLength } = verifyEventDataset(datasetId);
-  checkIndex(getDatabase(), indexFields(manifest, byteLength, events.length));
-  return { manifest, events };
+type Immutable<T> = { readonly [K in keyof T]: Immutable<T[K]> };
+type LoadedEventDataset = Immutable<{ manifest: EventDatasetManifest; events: MarketEvent[] }>;
+
+const verifiedDatasets = new Map<string, Readonly<{
+  manifestText: string;
+  dataset: LoadedEventDataset;
+  index: Readonly<typeof eventDatasets.$inferInsert>;
+  serializedBytes: number;
+}>>();
+
+function freezeJson(value: unknown): void {
+  if (value === null || typeof value !== "object") return;
+  for (const child of Object.values(value)) freezeJson(child);
+  Object.freeze(value);
 }
 
-function verifyEventDataset(datasetId: string) {
-  const stored = readManifest(datasetId);
+export function loadEventDataset(datasetId: string): LoadedEventDataset {
+  const filename = manifestPath(datasetId);
+  const bytes = readBytes(filename);
+  const text = utf8.decode(bytes);
+  const cached = verifiedDatasets.get(filename);
+  if (cached && cached.manifestText === text) {
+    for (const { chunkId } of cached.dataset.manifest.chunks) readVerifiedChunk(chunkId);
+    checkIndex(getDatabase(), cached.index);
+    verifiedDatasets.delete(filename);
+    verifiedDatasets.set(filename, cached);
+    return cached.dataset;
+  }
+
+  verifiedDatasets.delete(filename);
+  const { manifest, events, byteLength, serializedBytes } = verifyEventDataset(datasetId, {
+    manifest: parseManifest(datasetId, text), text, byteLength: bytes.length,
+  });
+  const index = indexFields(manifest, byteLength, events.length);
+  checkIndex(getDatabase(), index);
+  const dataset = { manifest, events };
+
+  if (serializedBytes <= MAX_CACHED_DATASET_BYTES) {
+    freezeJson(dataset);
+    let retainedBytes = serializedBytes;
+    for (const entry of verifiedDatasets.values()) retainedBytes += entry.serializedBytes;
+    while (verifiedDatasets.size >= MAX_CACHED_DATASETS || retainedBytes > MAX_CACHED_DATASET_BYTES) {
+      const [oldestName, oldest] = verifiedDatasets.entries().next().value!;
+      verifiedDatasets.delete(oldestName);
+      retainedBytes -= oldest.serializedBytes;
+    }
+    verifiedDatasets.set(filename, Object.freeze({ manifestText: text, dataset, index: Object.freeze(index), serializedBytes }));
+  }
+  return dataset;
+}
+
+function readVerifiedChunk(chunkId: string): Buffer {
+  const bytes = readBytes(eventChunkPath(chunkId));
+  if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== chunkId) throw new Error("Event chunk hash mismatch.");
+  return bytes;
+}
+
+function verifyEventDataset(datasetId: string, stored = readManifest(datasetId)) {
   const { manifest } = stored;
   const events: MarketEvent[] = [];
   const refs: EventChunkRef[] = [];
+  let serializedBytes = stored.byteLength;
   // Stream the same canonical identity as identifyEventDataset. One serialization
   // of each event array verifies its chunk envelope and feeds the dataset hash.
   const hash = createHash("sha256").update('{"events":[');
   const chunkPrefix = `{"datasetId":"${datasetId}","events":`;
   for (const [index, ref] of manifest.chunks.entries()) {
-    const bytes = readBytes(eventChunkPath(ref.chunkId));
-    if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== ref.chunkId) throw new Error("Event chunk hash mismatch.");
+    const bytes = readVerifiedChunk(ref.chunkId);
+    serializedBytes += bytes.length;
     const text = utf8.decode(bytes);
     const chunk = JSON.parse(text) as ChunkPayload;
     if (chunk?.datasetId !== datasetId || chunk.format !== EVENT_CHUNK_FORMAT || chunk.index !== index) throw new Error("Event chunk identity mismatch.");
@@ -237,7 +294,7 @@ function verifyEventDataset(datasetId: string) {
   hash.update(`],"format":"${EVENT_DATASET_FORMAT}","provenance":${canonicalJson(provenance)}}`);
   if (`sha256:${hash.digest("hex")}` !== datasetId) throw new Error("Loaded events do not reproduce the manifest identity.");
   verifyManifest(stored.text, describeDataset(events, datasetId, provenance, refs, manifest.createdAt));
-  return { manifest, events, byteLength: stored.byteLength };
+  return { manifest, events, byteLength: stored.byteLength, serializedBytes };
 }
 
 export interface EventDatasetRecovery {

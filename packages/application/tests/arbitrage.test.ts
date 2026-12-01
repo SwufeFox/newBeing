@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { BasketLeg, CapitalAllocation, ExperimentSpec, InstrumentSpecVersion, MarketEvent } from "@newbeing/core";
+import { ArbitrageEngine, type BasketLeg, type CapitalAllocation, type ExperimentSpec, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint } from "@newbeing/core";
 import {
   closeDatabaseForTests, getRunCheckpoint, getRunReport, instrumentContentHash, listRuns,
   getInstrumentSpecVersion, loadEventDataset, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
@@ -124,10 +124,19 @@ describe("frozen arbitrage experiment", () => {
 
   it("resumes an interrupted run without re-applying fills, fees or funding", () => {
     const { spec } = frozen();
-    // Stop after two events: both orders have filled, the funding settlement has not.
-    expect(() => runFrozenExperiment(spec.specId, { stopAfterEvents: 2 })).toThrow(/Event budget/);
-    const checkpoint = getRunCheckpoint(spec.specId);
-    expect(checkpoint?.eventCursor).toBe("1");
+    // Stop after two events. Both orders filled, and funding has yet to settle.
+    const checkpoints: RunCheckpoint[] = [];
+    expect(() => runFrozenExperiment(spec.specId, {
+      checkpointEvery: 1, stopAfterEvents: 2, onCheckpoint: (checkpoint) => checkpoints.push(checkpoint),
+    })).toThrow(/Event budget/);
+    expect(checkpoints.map((checkpoint) => checkpoint.eventCursor)).toEqual(["0", "1"]);
+    expect(getRunCheckpoint(spec.specId)).toEqual(checkpoints[1]);
+    expect(checkpoints.map((checkpoint) => checkpoint.format)).toEqual([2, 2]);
+    const digest = expect.stringMatching(/^[a-f0-9]{64}$/);
+    expect(checkpoints.map(({ state }) => JSON.parse(state))).toMatchObject([
+      { fills: { count: 1, sha256: digest } },
+      { fills: { count: 2, sha256: digest } },
+    ]);
     // Resume the interrupted run to completion and compare with a clean run of the
     // same frozen spec: identical outcome ID means nothing was applied twice.
     const resumed = runFrozenExperiment(spec.specId, { resume: true });
@@ -143,6 +152,27 @@ describe("frozen arbitrage experiment", () => {
     const checkpoint = getRunCheckpoint(spec.specId)!;
     saveRunCheckpoint({ ...checkpoint, ledger: "{\"tampered\":true}" });
     expect(() => runFrozenExperiment(spec.specId, { resume: true })).toThrow(/checkpoint|resume/i);
+  });
+
+  it("rejects a saved fill digest that disagrees with the replayed prefix", () => {
+    const { spec } = frozen();
+    expect(() => runFrozenExperiment(spec.specId, { stopAfterEvents: 2 })).toThrow(/Event budget/);
+    const checkpoint = getRunCheckpoint(spec.specId)!;
+    const state = checkpoint.state.replace(/("sha256":")[a-f0-9]{64}/, (_, key: string) => `${key}${"0".repeat(64)}`);
+    expect(state).not.toBe(checkpoint.state);
+    saveRunCheckpoint({ ...checkpoint, state });
+    expect(() => runFrozenExperiment(spec.specId, { resume: true })).toThrow(/Replayed prefix does not match/);
+  });
+
+  it("resumes a matching legacy checkpoint with inline fills", () => {
+    const { spec, datasetId } = frozen();
+    const { events, manifest } = loadEventDataset(datasetId);
+    const instruments = Object.fromEntries(spec.instruments.map(({ key }) => [key, getInstrumentSpecVersion(key, 1)!]));
+    const prefix = ArbitrageEngine.replay({ spec, events, instruments, manifest }, events.slice(0, 2));
+    saveRunCheckpoint(prefix.checkpoint());
+    const resumed = runFrozenExperiment(spec.specId, { resume: true });
+    expect(resumed.outcomeId).toBe(runFrozenExperiment(spec.specId).outcomeId);
+    expect(resumed.fundingEvents).toBe(1);
   });
 
   it("refuses a leg whose account holds another settlement currency", () => {
@@ -166,14 +196,32 @@ describe("frozen arbitrage experiment", () => {
     expect(() => freezeExperiment({ ...base, evidence: { ...base.evidence, funding: "assumed" } }, { now: () => T0 })).toThrow(/Assumed funding/);
   });
 
-  it("detects implementation drift instead of re-running under a new build", () => {
-    const { spec } = frozen();
-    const report = runFrozenExperiment(spec.specId);
-    expect(report.outcomeId).toBeTruthy();
-    const hash = arbitrageImplementationHash();
-    expect(hash.hash).toMatch(/^[a-f0-9]{64}$/);
-    expect(hash.components.length).toBeGreaterThan(0);
-    expect(hash.components.every((component) => component.endsWith(".js"))).toBe(true);
+  it("checks every compiled file again before reusing its fingerprint", () => {
+    const core = path.join(directory, "node_modules", "@newbeing", "core");
+    const application = path.join(directory, "node_modules", "@newbeing", "application");
+    for (const root of [core, application]) {
+      mkdirSync(path.join(root, "dist", "arbitrage"), { recursive: true });
+      writeFileSync(path.join(root, "package.json"), JSON.stringify({ main: "./dist/index.js" }));
+      writeFileSync(path.join(root, "dist", "index.js"), "export {};\n");
+    }
+    const engine = path.join(core, "dist", "arbitrage", "engine.js");
+    writeFileSync(engine, "export const engine = 1;\n");
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(directory);
+    try {
+      const before = arbitrageImplementationHash();
+      expect(arbitrageImplementationHash()).toEqual(before);
+      writeFileSync(engine, "export const engine = 2;\n");
+      const changed = arbitrageImplementationHash();
+      expect(changed.components).toEqual(before.components);
+      expect(changed.hash).not.toBe(before.hash);
+      const addition = path.join(application, "dist", "arbitrage", "market.js");
+      writeFileSync(addition, "export {};\n");
+      expect(arbitrageImplementationHash().components).toContain("@newbeing/application/dist/arbitrage/market.js");
+      rmSync(addition);
+      expect(arbitrageImplementationHash()).toEqual(changed);
+    } finally {
+      cwd.mockRestore();
+    }
   });
 
   it("verifies the stored dataset still reproduces its identity", () => {

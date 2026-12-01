@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
 import { canonicalJson, DEFAULT_WORKSPACE_STATE, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint } from "@newbeing/core";
 import {
-  ArbitrageReplayBlockedError, arbitrageRuns, closeDatabaseForTests, eventChunkPath, getDatabase, getEventDatasetRow,
+  ArbitrageReplayBlockedError, arbitrageRuns, closeDatabaseForTests, eventChunkPath, eventDatasets, EVENTS_PER_CHUNK, getDatabase, getEventDatasetRow,
   getInstrumentSpec, getInstrumentSpecByHash, getRunCheckpoint, getRunReport, identifyEventDataset, instrumentSpecs,
   listEventDatasets, listRuns, loadEventDataset, publishInstrumentRule, recoverEventDatasets, saveEventDataset,
   saveInstrumentSpec, saveRunCheckpoint, saveWorkspaceState, storageDirectory, type EventPublishStage,
@@ -145,9 +145,12 @@ describe("immutable event dataset", () => {
 
   it("restores missing immutable files with their original timestamp on reimport", () => {
     const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest, events });
     rmSync(eventChunkPath(manifest.chunks[0]!.chunkId));
+    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/ENOENT/);
     expect(saveEventDataset(events, { createdAt: REIMPORT_AT })).toEqual(manifest);
     rmSync(eventManifestPath(manifest.datasetId));
+    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/ENOENT/);
     expect(saveEventDataset(events, { createdAt: REIMPORT_AT })).toEqual(manifest);
     expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest, events });
   });
@@ -176,6 +179,7 @@ describe("immutable event dataset", () => {
     expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
       if (stage === "manifest-published") throw new Error("interrupted");
     } })).toThrow("interrupted");
+    expect(loadEventDataset(datasetId)).toEqual({ manifest, events });
     writeFileSync(eventManifestPath(datasetId), canonicalJson({ ...manifest, coverage: { ...manifest.coverage, hasTrades: false } }));
 
     expect(() => loadEventDataset(datasetId)).toThrow(/manifest integrity check/);
@@ -188,14 +192,64 @@ describe("immutable event dataset", () => {
 
   it("detects a changed timestamp on an indexed manifest", () => {
     const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest, events });
     writeFileSync(eventManifestPath(manifest.datasetId), canonicalJson({ ...manifest, createdAt: REIMPORT_AT }));
     expect(() => loadEventDataset(manifest.datasetId)).toThrow(/index does not match/);
   });
 
-  it("refuses a manifest whose chunks were tampered with", () => {
-    const manifest = saveEventDataset(events, { createdAt: "2026-11-30T00:00:00.000Z" });
-    writeFileSync(eventChunkPath(manifest.chunks[0]!.chunkId), "{}", "utf8");
-    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/identity mismatch|hash mismatch/);
+  it("checks the current index even when the manifest bytes are unchanged", () => {
+    const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest, events });
+    getDatabase().update(eventDatasets).set({ createdAt: REIMPORT_AT }).where(eq(eventDatasets.datasetId, manifest.datasetId)).run();
+    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/index does not match/);
+  });
+
+  it("reverifies a changed manifest after reimport with a new index row", () => {
+    const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    const original = loadEventDataset(manifest.datasetId);
+    rmSync(eventManifestPath(manifest.datasetId));
+    getDatabase().delete(eventDatasets).where(eq(eventDatasets.datasetId, manifest.datasetId)).run();
+    const reimported = saveEventDataset(events, { createdAt: REIMPORT_AT });
+    expect(reimported.datasetId).toBe(manifest.datasetId);
+    expect(reimported.createdAt).toBe(REIMPORT_AT);
+    expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest: reimported, events });
+    expect(original.manifest.createdAt).toBe(CREATED_AT);
+  });
+
+  it("rejects a same-length change in the last chunk on a warm read", () => {
+    const many = Array.from({ length: EVENTS_PER_CHUNK + 1 }, (_, index) => event(`e${index}`, T0 + index, index + 1));
+    const manifest = saveEventDataset(many, { createdAt: CREATED_AT });
+    const filename = eventChunkPath(manifest.chunks.at(-1)!.chunkId);
+    const original = readFileSync(filename, "utf8");
+    const tampered = original.replace('"price":"100"', '"price":"101"');
+    expect(tampered).not.toBe(original);
+    expect(Buffer.byteLength(tampered)).toBe(Buffer.byteLength(original));
+    const fileTime = new Date(T0);
+    utimesSync(filename, fileTime, fileTime);
+    expect(loadEventDataset(manifest.datasetId).events).toHaveLength(many.length);
+    writeFileSync(filename, tampered, "utf8");
+    utimesSync(filename, fileTime, fileTime);
+    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/chunk hash mismatch/);
+  });
+
+  it("shares a deeply frozen decoded dataset on warm reads", () => {
+    const book: MarketEvent = {
+      ...events[0]!, kind: "book-snapshot",
+      payload: { kind: "book-snapshot", bids: [{ price: "99", quantity: "1" }], asks: [{ price: "101", quantity: "1" }] },
+    };
+    const manifest = saveEventDataset([book], { createdAt: CREATED_AT });
+    const loaded = loadEventDataset(manifest.datasetId);
+    const first = loaded.events[0]!;
+    expect(Reflect.set(loaded, "manifest", {})).toBe(false);
+    expect(Reflect.set(loaded.manifest.coverage, "hasDepth", false)).toBe(false);
+    expect(Reflect.set(loaded.manifest.chunks[0]!, "chunkId", "changed")).toBe(false);
+    expect(Reflect.set(loaded.events, "0", events[0])).toBe(false);
+    expect(Reflect.set(first, "observedAt", T0 + 1)).toBe(false);
+    if (first.payload.kind !== "book-snapshot") throw new Error("Expected a book snapshot.");
+    expect(Reflect.set(first.payload.bids, "0", { price: "1", quantity: "1" })).toBe(false);
+    expect(Reflect.set(first.payload.bids[0]!, "price", "1")).toBe(false);
+    expect(loadEventDataset(manifest.datasetId)).toBe(loaded);
+    expect(loaded).toEqual({ manifest, events: [book] });
   });
 });
 

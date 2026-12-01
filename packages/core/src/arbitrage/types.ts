@@ -279,6 +279,8 @@ export interface ExperimentSpec {
 }
 
 export interface RunCheckpoint {
+  /** Format 2 stores a fill-history digest in state in place of the full array. */
+  format?: 2;
   runId: string;
   specId: string;
   eventCursor: string | null;
