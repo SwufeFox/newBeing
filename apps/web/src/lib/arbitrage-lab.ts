@@ -1,11 +1,10 @@
-import type { RunReport } from "@newbeing/core";
-
 export interface ArbitrageInstrumentRow {
   key: string;
   venue: string;
   underlying: string;
   settlementCurrency: string;
   effectiveAt: number;
+  version: number;
 }
 
 export interface ArbitrageDatasetRow {
@@ -30,7 +29,7 @@ export interface ArbitrageRunRow {
   outcomeId: string;
   status: string;
   createdAt: string;
-  report: RunReport | null;
+  hasReport: boolean;
 }
 
 export interface ArbitrageOverview {
@@ -44,15 +43,16 @@ export interface ArbitrageOpportunityLeg {
   instrumentKey: string;
   venue: string;
   price: string;
+  observedAt: number;
 }
 
 export interface ArbitrageOpportunity {
   buy: ArbitrageOpportunityLeg;
   sell: ArbitrageOpportunityLeg;
   grossSpread: string;
-  netSpread: string;
+  netSpread: string | null;
   executableUnits: string;
-  ruleBasis: string;
+  feeBasis: string;
 }
 
 export function formatArbitrageAmount(value: string | null, currency: string | null): string {

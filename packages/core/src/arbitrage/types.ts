@@ -305,7 +305,7 @@ export interface RunReport {
   runId: string;
   specId: string;
   outcomeId: string;
-  status: "completed" | "cancelled" | "failed";
+  status: "completed" | "awaiting-settlement" | "cancelled" | "failed";
   legs: readonly LegExecutionReport[];
   accounts: readonly AccountLedger[];
   /** Residual base-unit exposure per underlying; zero only when truly flat. */

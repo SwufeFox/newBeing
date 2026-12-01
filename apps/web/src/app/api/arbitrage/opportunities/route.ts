@@ -7,9 +7,8 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /**
- * Normalized executable spread from recorded book snapshots. This reports what the
- * dataset shows at its last snapshot — not a live quote and not an order suggestion.
- * Fees are applied only when both taker rates are supplied.
+ * Normalized spreads between recent, time-aligned recorded book snapshots.
+ * The result refers to the dataset, and fees apply when both rates are supplied.
  */
 export async function GET(request: Request): Promise<NextResponse> {
   const blocked = arbitrageReplayRejection();

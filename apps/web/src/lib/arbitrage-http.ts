@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { assertResearchAvailable, ResearchError } from "@newbeing/application";
+import { assertArbitrageAvailable, ResearchError } from "@newbeing/application";
+import { ArbitrageValidationError } from "@newbeing/core";
+import { ArbitrageReplayBlockedError } from "@newbeing/storage";
 
 export function arbitrageJson(body: unknown, status = 200): NextResponse {
   return NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -10,7 +12,7 @@ export function arbitrageJson(body: unknown, status = 200): NextResponse {
  *  workspace: a saved experiment could encode future events. */
 export function arbitrageReplayRejection(): NextResponse | null {
   try {
-    assertResearchAvailable("Arbitrage research is disabled while Replay is active, to avoid exposing future-derived results.");
+    assertArbitrageAvailable();
     return null;
   } catch (error) {
     if (error instanceof ResearchError) return arbitrageJson({ error: error.message }, error.status);
@@ -22,6 +24,8 @@ export function arbitrageFailure(error: unknown): NextResponse {
   if (error instanceof z.ZodError || error instanceof SyntaxError) {
     return arbitrageJson({ error: "Invalid arbitrage request." }, 400);
   }
+  if (error instanceof ArbitrageReplayBlockedError) return arbitrageJson({ error: error.message }, 409);
+  if (error instanceof ArbitrageValidationError) return arbitrageJson({ error: error.message }, 422);
   if (error instanceof ResearchError) {
     return arbitrageJson({
       error: error.message,

@@ -1,20 +1,42 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { MarketEvent } from "@newbeing/core";
+import Database from "better-sqlite3";
+import { eq } from "drizzle-orm";
+import { canonicalJson, DEFAULT_WORKSPACE_STATE, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint } from "@newbeing/core";
 import {
-  closeDatabaseForTests, eventChunkPath, identifyEventDataset, listEventDatasets, loadEventDataset,
-  recoverEventDatasets, saveEventDataset, storageDirectory, type EventPublishStage,
+  ArbitrageReplayBlockedError, arbitrageRuns, closeDatabaseForTests, eventChunkPath, getDatabase, getEventDatasetRow,
+  getInstrumentSpec, getInstrumentSpecByHash, getRunCheckpoint, getRunReport, identifyEventDataset, instrumentSpecs,
+  listEventDatasets, listRuns, loadEventDataset, publishInstrumentRule, recoverEventDatasets, saveEventDataset,
+  saveInstrumentSpec, saveRunCheckpoint, saveWorkspaceState, storageDirectory, type EventPublishStage,
 } from "../src/index.js";
 
 const T0 = 1_760_000_000_000;
+const CREATED_AT = "2026-11-30T00:00:00.000Z";
+const REIMPORT_AT = "2026-12-01T00:00:00.000Z";
 const event = (id: string, observedAt: number, sequence: number | null = null): MarketEvent => ({
   id, kind: "trade", instrumentKey: "binance:BTC-USDT", venue: "binance", exchangeTime: observedAt,
   observedAt, timePrecisionMs: 1, sequence, collectorVersion: "collector/1.0.0",
-  provenance: "recorded-history", quality: "ok",
+  provenance: "test-fixture", quality: "ok",
   payload: { kind: "trade", price: "100", quantity: "1", aggressor: "buy", tradeId: id },
 });
+
+const rule: InstrumentSpecVersion = {
+  key: "binance:BTC-USDT", venue: "binance", productId: "BTC-USDT", version: 1, underlying: "BTC",
+  quoteCurrency: "USDT", settlementCurrency: "USDT", marginCurrency: null, quantityUnit: "base",
+  contractMultiplier: "1", quantityStep: "0.01", priceTick: "0.1", minimumQuantity: "0.01", minimumNotional: null,
+  marketType: "spot", funding: null, expiry: null, conversion: null, supersededAt: null, effectiveAt: T0 - 100,
+  source: {
+    uri: "https://example.invalid/fixtures/BTC-USDT", publishedAt: null, observedAt: T0 - 100,
+    rawHash: "a".repeat(64), confirmation: "confirmed",
+  },
+};
+
+function eventManifestPath(datasetId: string): string {
+  return path.join(storageDirectory(), "events", "manifests", `${datasetId.slice(7)}.json`);
+}
 
 let directory: string;
 beforeEach(() => {
@@ -54,18 +76,24 @@ describe("immutable event dataset", () => {
   });
 
   it("splits large imports into multiple chunks and verifies each one", () => {
-    const many = Array.from({ length: 4_500 }, (_, index) => event(`m${index}`, T0 + index, index + 1));
+    const many = Array.from({ length: 4_500 }, (_, index) => event(`数据-${index}`, T0 + index, index + 1));
     const manifest = saveEventDataset(many, { createdAt: "2026-11-30T00:00:00.000Z" });
     expect(manifest.chunks).toHaveLength(3);
+    const expectedHash = createHash("sha256").update(canonicalJson({ format: "newbeing-events-v1", provenance: ["test-fixture"], events: many })).digest("hex");
+    expect(manifest.datasetId).toBe(`sha256:${expectedHash}`);
     expect(loadEventDataset(manifest.datasetId).events).toHaveLength(4_500);
     for (const chunk of manifest.chunks) expect(eventChunkPath(chunk.chunkId)).toContain(chunk.chunkId.slice(7));
   });
 
   it.each<EventPublishStage>(["chunk-temp-written", "chunk-published", "manifest-published"])("recovers an interrupted publication at %s", (stage) => {
-    expect(() => saveEventDataset(events, { createdAt: "2026-11-30T00:00:00.000Z", onStage: (at) => { if (at === stage) throw new Error("interrupted"); } })).toThrow("interrupted");
+    expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (at) => { if (at === stage) throw new Error("interrupted"); } })).toThrow("interrupted");
     closeDatabaseForTests();
+    expect(listEventDatasets()).toEqual([]);
     // Retrying the same import publishes the identical dataset without duplicating bytes.
-    const manifest = saveEventDataset(events, { createdAt: "2026-11-30T00:00:00.000Z" });
+    const manifest = saveEventDataset(events, { createdAt: REIMPORT_AT });
+    const firstManifestTimestamp = stage === "manifest-published" ? CREATED_AT : REIMPORT_AT;
+    expect(manifest.createdAt).toBe(firstManifestTimestamp);
+    expect(getEventDatasetRow(manifest.datasetId)?.createdAt).toBe(firstManifestTimestamp);
     expect(loadEventDataset(manifest.datasetId).events).toEqual(events);
     // A killed writer leaves a protocol temp behind; the maintenance pass discards it
     // and reports the dataset as verified instead of silently trusting the directory.
@@ -75,9 +103,163 @@ describe("immutable event dataset", () => {
     expect(readdirSync(path.join(storageDirectory(), "events", "chunks")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
+  it("reindexes an orphan manifest and only discards protocol temps in both directories", () => {
+    const { datasetId, manifest } = identifyEventDataset(events, CREATED_AT);
+    expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
+      if (stage === "manifest-published") throw new Error("interrupted");
+    } })).toThrow("interrupted");
+    closeDatabaseForTests();
+    expect(listEventDatasets()).toEqual([]);
+    const chunkPath = eventChunkPath(manifest.chunks[0]!.chunkId);
+    const manifestPath = eventManifestPath(datasetId);
+    const tempNames = [chunkPath, manifestPath].map((filename) => `.${path.basename(filename, ".json")}.07478ce7-66cb-4f18-bede-e39e7ed1bc02.tmp`);
+    writeFileSync(path.join(path.dirname(chunkPath), tempNames[0]!), "incomplete");
+    writeFileSync(path.join(path.dirname(manifestPath), tempNames[1]!), "incomplete");
+    writeFileSync(path.join(path.dirname(manifestPath), "unrelated.tmp"), "keep");
+
+    const recovery = recoverEventDatasets();
+    expect(recovery.errors).toEqual([]);
+    expect(recovery.verified).toEqual([datasetId]);
+    expect(recovery.discarded).toEqual(tempNames);
+    expect(readdirSync(path.dirname(manifestPath))).toContain("unrelated.tmp");
+    expect(getEventDatasetRow(datasetId)?.createdAt).toBe(CREATED_AT);
+    expect(loadEventDataset(datasetId)).toEqual({ manifest, events });
+  });
+
+  it("holds the writer lock while a chunk temp belongs to an active import", () => {
+    getDatabase();
+    const other = new Database(path.join(directory, "newbeing.sqlite"), { timeout: 0 });
+    try {
+      let checked = false;
+      saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
+        if (stage !== "chunk-temp-written") return;
+        expect(() => other.transaction(() => undefined).immediate()).toThrow(/database is locked/i);
+        expect(() => recoverEventDatasets()).toThrow(/requires its own SQLite transaction/);
+        checked = true;
+      } });
+      expect(checked).toBe(true);
+    } finally {
+      other.close();
+    }
+  });
+
+  it("restores missing immutable files with their original timestamp on reimport", () => {
+    const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    rmSync(eventChunkPath(manifest.chunks[0]!.chunkId));
+    expect(saveEventDataset(events, { createdAt: REIMPORT_AT })).toEqual(manifest);
+    rmSync(eventManifestPath(manifest.datasetId));
+    expect(saveEventDataset(events, { createdAt: REIMPORT_AT })).toEqual(manifest);
+    expect(loadEventDataset(manifest.datasetId)).toEqual({ manifest, events });
+  });
+
+  it("verifies a final chunk that already exists when the link is attempted", () => {
+    const { manifest } = identifyEventDataset(events, CREATED_AT);
+    const filename = eventChunkPath(manifest.chunks[0]!.chunkId);
+    expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
+      if (stage === "chunk-temp-written") writeFileSync(filename, "{}");
+    } })).toThrow(/chunk integrity check/);
+    expect(listEventDatasets()).toEqual([]);
+  });
+
+  it("rolls back a Replay transition attempted inside a publication hook", () => {
+    const { datasetId, manifest } = identifyEventDataset(events, CREATED_AT);
+    expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
+      if (stage === "chunk-temp-written") saveWorkspaceState({ ...DEFAULT_WORKSPACE_STATE, activeWorkspace: "replay" });
+    } })).toThrow(ArbitrageReplayBlockedError);
+    expect(listEventDatasets()).toEqual([]);
+    expect(() => loadEventDataset(datasetId)).toThrow(/ENOENT/);
+    expect(saveEventDataset(events, { createdAt: CREATED_AT })).toEqual(manifest);
+  });
+
+  it("rejects tampered coverage when loading, reimporting and recovering an orphan", () => {
+    const { datasetId, manifest } = identifyEventDataset(events, CREATED_AT);
+    expect(() => saveEventDataset(events, { createdAt: CREATED_AT, onStage: (stage) => {
+      if (stage === "manifest-published") throw new Error("interrupted");
+    } })).toThrow("interrupted");
+    writeFileSync(eventManifestPath(datasetId), canonicalJson({ ...manifest, coverage: { ...manifest.coverage, hasTrades: false } }));
+
+    expect(() => loadEventDataset(datasetId)).toThrow(/manifest integrity check/);
+    expect(() => saveEventDataset(events, { createdAt: REIMPORT_AT })).toThrow(/manifest integrity check/);
+    const recovery = recoverEventDatasets();
+    expect(recovery.verified).toEqual([]);
+    expect(recovery.errors).toEqual([{ datasetId, error: "Event manifest integrity check failed." }]);
+    expect(listEventDatasets()).toEqual([]);
+  });
+
+  it("detects a changed timestamp on an indexed manifest", () => {
+    const manifest = saveEventDataset(events, { createdAt: CREATED_AT });
+    writeFileSync(eventManifestPath(manifest.datasetId), canonicalJson({ ...manifest, createdAt: REIMPORT_AT }));
+    expect(() => loadEventDataset(manifest.datasetId)).toThrow(/index does not match/);
+  });
+
   it("refuses a manifest whose chunks were tampered with", () => {
     const manifest = saveEventDataset(events, { createdAt: "2026-11-30T00:00:00.000Z" });
     writeFileSync(eventChunkPath(manifest.chunks[0]!.chunkId), "{}", "utf8");
     expect(() => loadEventDataset(manifest.datasetId)).toThrow(/identity mismatch|hash mismatch/);
+  });
+});
+
+describe("Arbitrage storage", () => {
+  it("resolves an earlier immutable rule by hash and selects the newest visible, effective rule", () => {
+    const original = saveInstrumentSpec(rule);
+    const laterObserved = { ...rule, version: 2, effectiveAt: T0, source: { ...rule.source, observedAt: T0 + 100 } };
+    const laterEffective = { ...rule, version: 3, effectiveAt: T0 + 200, source: { ...rule.source, observedAt: T0 + 50 } };
+    saveInstrumentSpec(laterObserved);
+    saveInstrumentSpec(laterEffective);
+
+    expect(getInstrumentSpec(rule.key, T0 - 101)).toBeUndefined();
+    expect(getInstrumentSpec(rule.key, T0 + 99)).toEqual(rule);
+    expect(getInstrumentSpec(rule.key, T0 + 100)).toEqual(laterObserved);
+    expect(getInstrumentSpec(rule.key, T0 + 200)).toEqual(laterEffective);
+    expect(getInstrumentSpec(rule.key)).toEqual(laterEffective);
+    expect(getInstrumentSpecByHash(rule.key, original.contentHash)).toEqual(rule);
+    expect(getInstrumentSpecByHash("binance:ETH-USDT", original.contentHash)).toBeUndefined();
+    getDatabase().update(instrumentSpecs).set({ payload: canonicalJson({ ...rule, quantityStep: "2" }) }).where(
+      // A corrupted row can still claim the frozen hash.
+      eq(instrumentSpecs.contentHash, original.contentHash),
+    ).run();
+    expect(() => getInstrumentSpecByHash(rule.key, original.contentHash)).toThrow(/content integrity/);
+  });
+
+  it("publishes a new revision when a venue returns to earlier rule semantics", () => {
+    const original = publishInstrumentRule(rule);
+    publishInstrumentRule({ ...rule, quantityStep: "2", effectiveAt: T0, source: { ...rule.source, observedAt: T0 } });
+    const reverted = publishInstrumentRule({ ...rule, effectiveAt: T0 + 100, source: { ...rule.source, observedAt: T0 + 100 } });
+    expect(getInstrumentSpec(rule.key, T0)?.quantityStep).toBe("2");
+    expect(getInstrumentSpec(rule.key, T0 + 100)?.quantityStep).toBe(rule.quantityStep);
+    expect(reverted).toMatchObject({ version: 3, reused: false });
+    expect(getInstrumentSpecByHash(rule.key, original.contentHash)).toEqual(rule);
+  });
+
+  it("guards storage writes while Replay owns the workspace", () => {
+    saveWorkspaceState({ ...DEFAULT_WORKSPACE_STATE, activeWorkspace: "replay" });
+    expect(() => saveEventDataset([event("fixture", T0)], { createdAt: CREATED_AT })).toThrow(ArbitrageReplayBlockedError);
+    expect(() => recoverEventDatasets()).toThrow(ArbitrageReplayBlockedError);
+    expect(() => saveInstrumentSpec(rule)).toThrow(ArbitrageReplayBlockedError);
+    expect(() => publishInstrumentRule(rule)).toThrow(ArbitrageReplayBlockedError);
+    expect(() => saveRunCheckpoint({
+      runId: "fixture-run", specId: "fixture-spec", eventCursor: null, state: "{}", ledger: "{}", pendingOrders: "[]", updatedAt: CREATED_AT,
+    })).toThrow(ArbitrageReplayBlockedError);
+    expect(listEventDatasets()).toEqual([]);
+    expect(getInstrumentSpec(rule.key)).toBeUndefined();
+    expect(listRuns()).toEqual([]);
+  });
+
+  it("lists report presence without parsing reports and preserves legacy report identities", () => {
+    const legacy = { runId: "fixture-legacy", specId: "fixture-spec", outcomeId: '{"legacy":"fixture"}', status: "completed", createdAt: REIMPORT_AT };
+    getDatabase().insert(arbitrageRuns).values({ ...legacy, report: canonicalJson(legacy) }).run();
+    const checkpoint: RunCheckpoint = {
+      runId: "fixture-running", specId: "fixture-spec", eventCursor: null, state: "{}", ledger: "{}", pendingOrders: "[]", updatedAt: CREATED_AT,
+    };
+    saveRunCheckpoint(checkpoint);
+    saveRunCheckpoint({ ...checkpoint, runId: legacy.runId });
+    expect(getRunReport(legacy.runId)).toEqual(legacy);
+    expect(getRunCheckpoint(legacy.runId)).toBeUndefined();
+
+    getDatabase().update(arbitrageRuns).set({ report: "invalid JSON" }).where(eq(arbitrageRuns.runId, legacy.runId)).run();
+    expect(listRuns()).toEqual([
+      { ...legacy, hasReport: true },
+      { runId: checkpoint.runId, specId: checkpoint.specId, outcomeId: "", status: "running", createdAt: CREATED_AT, hasReport: false },
+    ]);
   });
 });

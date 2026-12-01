@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, FlaskConical, Play, RefreshCcw, ShieldAlert } from "lucide-react";
 import type { RunReport } from "@newbeing/core";
 import { Button } from "@/components/ui/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   evidenceLabel, formatArbitrageAmount, formatSignedAmount, legStatusLabel,
-  type ArbitrageOpportunity, type ArbitrageOverview, type ArbitrageRunRow,
+  type ArbitrageOpportunity, type ArbitrageOpportunityLeg, type ArbitrageOverview,
 } from "@/lib/arbitrage-lab";
 import { useCopy } from "@/lib/i18n";
 import type { UiLocale } from "@/lib/preferences";
@@ -15,19 +16,21 @@ interface ArbitrageCopy {
   title: string; subtitle: string;
   opportunities: string; experiments: string; evidence: string;
   refresh: string; loading: string; empty: string;
-  instruments: string; datasets: string; runs: string;
-  run: string; resume: string;
-  hypothesis: string; net: string; reconciled: string; notReconciled: string;
+  instruments: string; datasets: string;
+  run: string; resume: string; runLoading: string;
+  reportLoading: string; reportEmpty: string;
+  net: string; pnlUnavailable: string; reconciled: string; notReconciled: string;
+  awaitingSettlement: string; settlementMissing: string;
   fees: string; funding: string; fundingMissing: string;
   residual: string; flat: string;
   exposures: string; naked: string; breaches: string;
   accounts: string; legs: string;
   markout: string;
   falsification: string; unavailable: string;
-  evidenceState: string; confirming: string;
+  evidenceState: string;
   spreadTitle: string; spreadIntro: string;
   buyAt: string; sellAt: string; grossSpread: string; netSpread: string;
-  depth: string; ruleBasis: string; none: string;
+  depth: string; feeBasis: string; feesNotApplied: string; none: string;
   seconds: (ms: number) => string;
 }
 
@@ -37,19 +40,21 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     subtitle: "Multi-leg basis research over recorded events. Results describe the frozen model and its evidence, not a live order path.",
     opportunities: "Opportunities", experiments: "Experiments", evidence: "Evidence",
     refresh: "Refresh", loading: "Reading local arbitrage store…", empty: "Nothing recorded yet.",
-    instruments: "Rule versions", datasets: "Event datasets", runs: "Runs",
-    run: "Run frozen experiment", resume: "Resume interrupted run",
-    hypothesis: "Hypothesis", net: "Net PnL", reconciled: "Reconciled", notReconciled: "Not reconciled",
+    instruments: "Rule versions", datasets: "Event datasets",
+    run: "Run frozen experiment", resume: "Resume interrupted run", runLoading: "Running frozen experiment…",
+    reportLoading: "Loading run evidence…", reportEmpty: "No run evidence yet.",
+    net: "Net PnL", pnlUnavailable: "Unavailable", reconciled: "Reconciled", notReconciled: "Not reconciled",
+    awaitingSettlement: "Awaiting official settlement", settlementMissing: "The recorded events ended without settlement evidence for the open positions.",
     fees: "Fees", funding: "Funding", fundingMissing: "Funding not recorded",
     residual: "Residual exposure", flat: "Flat",
     exposures: "Maximum unhedged exposure", naked: "Longest naked time", breaches: "Risk breaches",
     accounts: "Accounts", legs: "Legs",
     markout: "Markout samples (diagnostic; never added to PnL)",
     falsification: "Falsification conditions", unavailable: "Not modelled",
-    evidenceState: "Evidence", confirming: "Confirming",
-    spreadTitle: "Recorded cross-venue spread", spreadIntro: "Best executable bid/ask at the dataset's last recorded book snapshot, normalized to base units.",
+    evidenceState: "Evidence",
+    spreadTitle: "Recorded cross-venue spread", spreadIntro: "Executable bid and ask from recorded books, normalized to base units. Paired snapshots were received within 30 seconds of each other.",
     buyAt: "Buy leg", sellAt: "Sell leg", grossSpread: "Gross spread", netSpread: "Spread after fees",
-    depth: "Executable depth", ruleBasis: "Rule basis", none: "No recorded book for this pair.",
+    depth: "Executable depth", feeBasis: "Fee basis", feesNotApplied: "Fees not applied", none: "No recorded book for this pair.",
     seconds: (ms: number) => `${Math.round(ms / 1000)}s`,
   },
   zh: {
@@ -57,108 +62,162 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     subtitle: "基于已记录事件的多腿基差研究。结果只描述冻结的模型与证据，不代表真实下单路径。",
     opportunities: "机会", experiments: "实验", evidence: "证据",
     refresh: "刷新", loading: "正在读取本地套利存储…", empty: "尚无记录。",
-    instruments: "规则版本", datasets: "事件数据集", runs: "运行",
-    run: "运行冻结实验", resume: "恢复中断的运行",
-    hypothesis: "假设", net: "净收益", reconciled: "已对账", notReconciled: "未对账",
+    instruments: "规则版本", datasets: "事件数据集",
+    run: "运行冻结实验", resume: "恢复中断的运行", runLoading: "正在运行冻结实验…",
+    reportLoading: "正在读取运行证据…", reportEmpty: "尚无运行证据。",
+    net: "净收益", pnlUnavailable: "暂不可用", reconciled: "已对账", notReconciled: "未对账",
+    awaitingSettlement: "等待官方结算", settlementMissing: "记录结束时仍缺少未平仓头寸的结算证据。",
     fees: "费用", funding: "资金费", fundingMissing: "未记录资金费",
     residual: "残余敞口", flat: "已平",
     exposures: "最大未对冲敞口", naked: "最长裸露时间", breaches: "风险违规",
     accounts: "账户", legs: "腿",
     markout: "标记差样本（仅诊断，不计入收益）",
     falsification: "证伪条件", unavailable: "未建模",
-    evidenceState: "证据", confirming: "确认中",
-    spreadTitle: "已记录跨平台价差", spreadIntro: "取自数据集最后一笔盘口快照的可成交买一/卖一，按标的基础单位归一。",
+    evidenceState: "证据",
+    spreadTitle: "已记录跨平台价差", spreadIntro: "取已记录盘口中的可成交买一和卖一，按标的基础单位归一。配对快照的接收时间相差不超过 30 秒。",
     buyAt: "买入腿", sellAt: "卖出腿", grossSpread: "毛价差", netSpread: "扣费后价差",
-    depth: "可成交深度", ruleBasis: "规则依据", none: "该组合没有已记录盘口。",
+    depth: "可成交深度", feeBasis: "费用依据", feesNotApplied: "未计入费用", none: "该组合没有已记录盘口。",
     seconds: (ms: number) => `${Math.round(ms / 1000)} 秒`,
   },
 };
 
+const STORE_UNAVAILABLE = "Arbitrage store unavailable.";
+const SPREADS_UNAVAILABLE = "Recorded spreads are unavailable.";
+const REPORT_UNAVAILABLE = "Run evidence is unavailable.";
+const RUN_FAILED = "Run failed.";
+const MISSING_SETTLEMENT = "MISSING_OFFICIAL_SETTLEMENT:";
+const PANELS = ["opportunities", "experiments", "evidence"] as const;
+
+type LoadResult<T> = { data: T } | { error: string };
+type RefreshResult<T> = { refreshToken: number; result: LoadResult<T> };
+type ReportResult = RefreshResult<RunReport> & { runId: string; outcomeId: string };
+
+async function readArbitrageJson<T>(url: string, options: RequestInit, unavailable: string): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", ...options });
+  const payload = await response.json().catch(() => { throw new Error(unavailable); });
+  if (!response.ok) throw new Error((payload as { error?: string } | null)?.error ?? unavailable);
+  return payload as T;
+}
+
 async function readOverview(signal: AbortSignal): Promise<ArbitrageOverview> {
-  const responses = await Promise.all([
-    fetch("/api/arbitrage/instruments", { cache: "no-store", signal }),
-    fetch("/api/arbitrage/datasets", { cache: "no-store", signal }),
-    fetch("/api/arbitrage/experiments", { cache: "no-store", signal }),
-    fetch("/api/arbitrage/runs", { cache: "no-store", signal }),
+  const [instruments, datasets, experiments, runs] = await Promise.all([
+    readArbitrageJson<{ items: ArbitrageOverview["instruments"] }>("/api/arbitrage/instruments", { signal }, STORE_UNAVAILABLE),
+    readArbitrageJson<{ items: ArbitrageOverview["datasets"] }>("/api/arbitrage/datasets", { signal }, STORE_UNAVAILABLE),
+    readArbitrageJson<{ items: ArbitrageOverview["experiments"] }>("/api/arbitrage/experiments", { signal }, STORE_UNAVAILABLE),
+    readArbitrageJson<{ items: ArbitrageOverview["runs"] }>("/api/arbitrage/runs", { signal }, STORE_UNAVAILABLE),
   ]);
-  for (const response of responses) {
-    if (!response.ok) throw new Error((await response.json().catch(() => ({})) as { error?: string }).error ?? "Arbitrage store unavailable.");
-  }
-  const [instruments, datasets, experiments, runs] = await Promise.all(responses.map((response) => response.json())) as [
-    { items: ArbitrageOverview["instruments"] }, { items: ArbitrageOverview["datasets"] },
-    { items: ArbitrageOverview["experiments"] }, { items: ArbitrageOverview["runs"] },
-  ];
   return { instruments: instruments.items, datasets: datasets.items, experiments: experiments.items, runs: runs.items };
 }
 
-type Panel = "opportunities" | "experiments" | "evidence";
-
 export function ArbitrageLab(): React.JSX.Element {
   const copy = useCopy(COPY);
-  const [panel, setPanel] = useState<Panel>("opportunities");
+  const [panel, setPanel] = useState("opportunities");
   const [overview, setOverview] = useState<ArbitrageOverview | null>(null);
-  const [opportunities, setOpportunities] = useState<ArbitrageOpportunity[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const [spreadRead, setSpreadRead] = useState<RefreshResult<ArbitrageOpportunity[]> | null>(null);
+  const [reportRead, setReportRead] = useState<ReportResult | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [selectedRun, setSelectedRun] = useState<RunReport | null>(null);
-  /* Reading the store is an external-system sync, not derived state: every load runs
-     from the effect below, and a post-run refresh just asks it to run again. */
   const [refreshToken, setRefreshToken] = useState(0);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const evidenceTabRef = useRef<HTMLButtonElement>(null);
 
   const reload = useCallback((): void => { setRefreshToken((token) => token + 1); }, []);
 
   useEffect(() => {
-    let cancelled = false;
     const controller = new AbortController();
+    const { signal } = controller;
     const refresh = async (): Promise<void> => {
+      let next: ArbitrageOverview;
       try {
-        const next = await readOverview(controller.signal);
-        if (cancelled) return;
-        setOverview(next);
-        const dataset = next.datasets[0];
-        if (!dataset) { setOpportunities([]); setError(null); return; }
-        const response = await fetch(`/api/arbitrage/opportunities?datasetId=${encodeURIComponent(dataset.datasetId)}`, { cache: "no-store", signal: controller.signal });
-        if (cancelled) return;
-        const payload = await response.json() as { items?: ArbitrageOpportunity[] };
-        setOpportunities(response.ok ? payload.items ?? [] : []);
-        setError(null);
+        next = await readOverview(signal);
       } catch (caught) {
-        if (cancelled || controller.signal.aborted) return;
-        setError(caught instanceof Error ? caught.message : "Arbitrage store unavailable.");
+        if (!signal.aborted) setOverviewError(caught instanceof Error ? caught.message : STORE_UNAVAILABLE);
+        return;
       }
+      if (signal.aborted) return;
+      setOverview(next);
+      setOverviewError(null);
+
+      const dataset = next.datasets[0];
+      let result: LoadResult<ArbitrageOpportunity[]>;
+      try {
+        const items = dataset === undefined ? [] : (await readArbitrageJson<{ items: ArbitrageOpportunity[] }>(
+          `/api/arbitrage/opportunities?datasetId=${encodeURIComponent(dataset.datasetId)}`, { signal }, SPREADS_UNAVAILABLE,
+        )).items;
+        result = { data: items };
+      } catch (caught) {
+        result = { error: caught instanceof Error ? caught.message : SPREADS_UNAVAILABLE };
+      }
+      if (!signal.aborted) setSpreadRead({ refreshToken, result });
     };
     void refresh();
-    const onVisible = (): void => { if (document.visibilityState === "visible") void refresh(); };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      document.removeEventListener("visibilitychange", onVisible);
-    };
+    return () => controller.abort();
   }, [refreshToken]);
 
-  const runExperiment = useCallback(async (specId: string, resume: boolean): Promise<void> => {
+  useEffect(() => {
+    const onVisible = (): void => { if (document.visibilityState === "visible") reload(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [reload]);
+
+  const latestRun = overview?.runs.find((run) => run.hasReport);
+  const latestRead = reportRead !== null && reportRead.runId === latestRun?.runId && reportRead.outcomeId === latestRun.outcomeId
+    ? reportRead : null;
+  const report = selectedRun ?? (latestRead && "data" in latestRead.result ? latestRead.result.data : null);
+  const reportError = latestRead?.refreshToken === refreshToken && "error" in latestRead.result ? latestRead.result.error : null;
+  const shouldReadReport = panel === "evidence" && report === null && reportError === null;
+  const runId = shouldReadReport ? latestRun?.runId : undefined;
+  const outcomeId = shouldReadReport ? latestRun?.outcomeId : undefined;
+  const spreads = spreadRead?.refreshToken === refreshToken ? spreadRead.result : null;
+
+  useEffect(() => {
+    if (runId === undefined || outcomeId === undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const readReport = async (): Promise<void> => {
+      let result: LoadResult<RunReport>;
+      try {
+        const { report } = await readArbitrageJson<{ report?: RunReport }>(
+          `/api/arbitrage/runs?runId=${encodeURIComponent(runId)}`, { signal }, REPORT_UNAVAILABLE,
+        );
+        if (!report) throw new Error(REPORT_UNAVAILABLE);
+        result = { data: report };
+      } catch (caught) {
+        result = { error: caught instanceof Error ? caught.message : REPORT_UNAVAILABLE };
+      }
+      if (!signal.aborted) setReportRead({ runId, outcomeId, refreshToken, result });
+    };
+    void readReport();
+    return () => controller.abort();
+  }, [runId, outcomeId, refreshToken]);
+
+  const runExperiment = async (specId: string, resume: boolean): Promise<void> => {
+    if (busy) return;
     setBusy(true);
+    setActionError(null);
     try {
-      const response = await fetch("/api/arbitrage/runs", {
+      const { report } = await readArbitrageJson<{ report?: RunReport }>("/api/arbitrage/runs", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ specId, resume }),
-      });
-      const payload = await response.json() as { report?: RunReport; error?: string };
-      if (!response.ok || !payload.report) throw new Error(payload.error ?? "Run failed.");
-      setSelectedRun(payload.report);
+      }, RUN_FAILED);
+      if (!report) throw new Error(RUN_FAILED);
+      setSelectedRun(report);
       setPanel("evidence");
+      const evidenceTab = evidenceTabRef.current;
+      // Programmatic selection must move focus out of the panel it hides.
+      if (evidenceTab?.getAttribute("aria-selected") === "false" && tabsRef.current?.contains(document.activeElement)) {
+        evidenceTab.focus();
+      }
       reload();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Run failed.");
+      setActionError(caught instanceof Error ? caught.message : RUN_FAILED);
     } finally {
       setBusy(false);
     }
-  }, [reload]);
-
-  const latest = useMemo<ArbitrageRunRow | undefined>(() => overview?.runs.find((run) => run.report !== null), [overview]);
-  const report = selectedRun ?? latest?.report ?? null;
+  };
 
   return (
     <main className="arbitrage-lab" aria-labelledby="arbitrage-lab-title">
@@ -173,135 +232,166 @@ export function ArbitrageLab(): React.JSX.Element {
         </div>
       </header>
 
-      <nav className="arbitrage-lab-tabs" role="tablist" aria-label={copy.title}>
-        {(["opportunities", "experiments", "evidence"] as const).map((value) => (
-          <button
-            key={value}
-            type="button"
-            role="tab"
-            aria-selected={panel === value}
-            className="arbitrage-lab-tab"
-            onClick={() => setPanel(value)}
-          >
-            {copy[value]}
-          </button>
-        ))}
-      </nav>
+      <Tabs className="arbitrage-lab-content" value={panel} onValueChange={setPanel} ref={tabsRef}>
+        <TabsList className="arbitrage-lab-tabs" aria-label={copy.title}>
+          {PANELS.map((value) => (
+            <TabsTrigger key={value} value={value} className="arbitrage-lab-tab" ref={value === "evidence" ? evidenceTabRef : undefined}>
+              {copy[value]}
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
-      {error !== null && <p className="arbitrage-lab-error" role="alert"><AlertTriangle size={14} aria-hidden /> {error}</p>}
+        {overviewError !== null && <LabError message={overviewError} />}
+        {actionError !== null && <LabError message={actionError} />}
 
-      {panel === "opportunities" && (
-        <section className="arbitrage-lab-grid" aria-label={copy.opportunities}>
-          <div className="arbitrage-lab-card">
-            <h2>{copy.spreadTitle}</h2>
-            <p className="arbitrage-lab-note">{copy.spreadIntro}</p>
-            {opportunities === null
-              ? <p className="arbitrage-lab-note">{copy.loading}</p>
-              : opportunities.length === 0 ? <p className="arbitrage-lab-note">{copy.none}</p>
-              : <div className="arbitrage-lab-scroll">
+        <TabsContent value="opportunities" className="arbitrage-lab-panel">
+          <div className="arbitrage-lab-grid">
+            <div className="arbitrage-lab-card">
+              <h2>{copy.spreadTitle}</h2>
+              <p className="arbitrage-lab-note">{copy.spreadIntro}</p>
+              {spreads === null ? overviewError === null && <p className="arbitrage-lab-note" role="status">{copy.loading}</p>
+                : "error" in spreads ? <LabError message={spreads.error} />
+                : spreads.data.length === 0 ? <p className="arbitrage-lab-note">{copy.none}</p>
+                : <div className="arbitrage-lab-scroll">
+                    <table className="derivatives-table">
+                      <thead><tr>
+                        <th scope="col">{copy.buyAt}</th><th scope="col">{copy.sellAt}</th>
+                        <th scope="col">{copy.grossSpread}</th><th scope="col">{copy.netSpread}</th>
+                        <th scope="col">{copy.depth}</th><th scope="col">{copy.feeBasis}</th>
+                      </tr></thead>
+                      <tbody>
+                        {spreads.data.map((row) => (
+                          <tr key={`${row.buy.instrumentKey}:${row.sell.instrumentKey}`}>
+                            <OpportunityLeg leg={row.buy} />
+                            <OpportunityLeg leg={row.sell} />
+                            <td className="mono">{formatSignedAmount(row.grossSpread)}</td>
+                            <td className="mono">{formatSignedAmount(row.netSpread)}</td>
+                            <td className="mono">{row.executableUnits}</td>
+                            <td className="mono">{row.feeBasis === "fees not applied" ? copy.feesNotApplied : row.feeBasis}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>}
+            </div>
+            <div className="arbitrage-lab-card">
+              <h2>{copy.instruments}</h2>
+              {overview === null ? overviewError === null && <p className="arbitrage-lab-note">{copy.loading}</p> : overview.instruments.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
+                <div className="arbitrage-lab-scroll">
                   <table className="derivatives-table">
-                    <thead><tr>
-                      <th scope="col">{copy.buyAt}</th><th scope="col">{copy.sellAt}</th>
-                      <th scope="col">{copy.grossSpread}</th><th scope="col">{copy.netSpread}</th>
-                      <th scope="col">{copy.depth}</th><th scope="col">{copy.ruleBasis}</th>
-                    </tr></thead>
+                    <thead><tr><th scope="col">Key</th><th scope="col">Underlying</th><th scope="col">Settlement</th><th scope="col">Effective</th></tr></thead>
                     <tbody>
-                      {opportunities.map((row) => (
-                        <tr key={`${row.buy.instrumentKey}:${row.sell.instrumentKey}`}>
-                          <td className="mono">{row.buy.instrumentKey}<br /><span className="arbitrage-lab-note">{row.buy.price} · {row.buy.venue}</span></td>
-                          <td className="mono">{row.sell.instrumentKey}<br /><span className="arbitrage-lab-note">{row.sell.price} · {row.sell.venue}</span></td>
-                          <td className="mono">{formatSignedAmount(row.grossSpread)}</td>
-                          <td className="mono">{formatSignedAmount(row.netSpread)}</td>
-                          <td className="mono">{row.executableUnits}</td>
-                          <td className="mono">{row.ruleBasis}</td>
+                      {overview.instruments.map((instrument) => (
+                        <tr key={`${instrument.key}@${instrument.version}`}>
+                          <td className="mono">{instrument.key}</td>
+                          <td>{instrument.underlying}</td>
+                          <td className="mono">{instrument.settlementCurrency}</td>
+                          <td className="mono">{new Date(instrument.effectiveAt).toISOString()}</td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
-                </div>}
+                </div>
+              )}
+            </div>
+            <div className="arbitrage-lab-card">
+              <h2>{copy.datasets}</h2>
+              {overview === null ? overviewError === null && <p className="arbitrage-lab-note">{copy.loading}</p> : overview.datasets.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
+                <div className="arbitrage-lab-scroll">
+                  <table className="derivatives-table">
+                    <thead><tr><th scope="col">Dataset</th><th scope="col">Events</th><th scope="col">Range</th></tr></thead>
+                    <tbody>
+                      {overview.datasets.map((dataset) => (
+                        <tr key={dataset.datasetId}>
+                          <td className="mono">{dataset.datasetId.slice(0, 18)}…</td>
+                          <td className="mono">{dataset.events}</td>
+                          <td className="mono">{new Date(dataset.startAt).toISOString()} → {new Date(dataset.endAt).toISOString()}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
-          <div className="arbitrage-lab-card">
-            <h2>{copy.instruments}</h2>
-            {overview === null ? <p className="arbitrage-lab-note">{copy.loading}</p> : overview.instruments.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
-              <table className="derivatives-table">
-                <thead><tr><th scope="col">Key</th><th scope="col">Underlying</th><th scope="col">Settlement</th><th scope="col">Effective</th></tr></thead>
-                <tbody>
-                  {overview.instruments.map((instrument) => (
-                    <tr key={instrument.key}>
-                      <td className="mono">{instrument.key}</td>
-                      <td>{instrument.underlying}</td>
-                      <td className="mono">{instrument.settlementCurrency}</td>
-                      <td className="mono">{new Date(instrument.effectiveAt).toISOString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-          <div className="arbitrage-lab-card">
-            <h2>{copy.datasets}</h2>
-            {overview === null ? <p className="arbitrage-lab-note">{copy.loading}</p> : overview.datasets.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
-              <table className="derivatives-table">
-                <thead><tr><th scope="col">Dataset</th><th scope="col">Events</th><th scope="col">Range</th></tr></thead>
-                <tbody>
-                  {overview.datasets.map((dataset) => (
-                    <tr key={dataset.datasetId}>
-                      <td className="mono">{dataset.datasetId.slice(0, 18)}…</td>
-                      <td className="mono">{dataset.events}</td>
-                      <td className="mono">{new Date(dataset.startAt).toISOString()} → {new Date(dataset.endAt).toISOString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </section>
-      )}
+        </TabsContent>
 
-      {panel === "experiments" && (
-        <section className="arbitrage-lab-grid" aria-label={copy.experiments}>
-          <div className="arbitrage-lab-card">
-            <h2>{copy.experiments}</h2>
-            {overview === null ? <p className="arbitrage-lab-note">{copy.loading}</p> : overview.experiments.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
-              <ul className="arbitrage-lab-list">
-                {overview.experiments.map((experiment) => (
-                  <li key={experiment.specId}>
-                    <div>
-                      <p className="arbitrage-lab-hypothesis"><FlaskConical size={14} aria-hidden /> {experiment.hypothesis}</p>
-                      <p className="arbitrage-lab-note mono">{experiment.specId.slice(0, 20)}… · {new Date(experiment.createdAt).toISOString()}</p>
-                    </div>
-                    <div className="arbitrage-lab-list-actions">
-                      <Button size="sm" icon={<Play size={14} />} disabled={busy} onClick={() => void runExperiment(experiment.specId, false)}>{copy.run}</Button>
-                      <Button size="sm" variant="outline" disabled={busy} onClick={() => void runExperiment(experiment.specId, true)}>{copy.resume}</Button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
+        <TabsContent value="experiments" className="arbitrage-lab-panel">
+          <div className="arbitrage-lab-grid">
+            <div className="arbitrage-lab-card">
+              <h2>{copy.experiments}</h2>
+              {busy && <p className="arbitrage-lab-note" role="status">{copy.runLoading}</p>}
+              {overview === null ? overviewError === null && <p className="arbitrage-lab-note">{copy.loading}</p> : overview.experiments.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
+                <ul className="arbitrage-lab-list">
+                  {overview.experiments.map((experiment) => (
+                    <li key={experiment.specId}>
+                      <div>
+                        <p className="arbitrage-lab-hypothesis"><FlaskConical size={14} aria-hidden /> {experiment.hypothesis}</p>
+                        <p className="arbitrage-lab-note mono">{experiment.specId.slice(0, 20)}… · {new Date(experiment.createdAt).toISOString()}</p>
+                      </div>
+                      <div className="arbitrage-lab-list-actions">
+                        <Button size="sm" icon={<Play size={14} />} aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, false)}>{copy.run}</Button>
+                        <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, true)}>{copy.resume}</Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
-        </section>
-      )}
+        </TabsContent>
 
-      {panel === "evidence" && (
-        <section className="arbitrage-lab-grid" aria-label={copy.evidence}>
-          {report === null ? <p className="arbitrage-lab-note">{copy.empty}</p> : <RunEvidence report={report} copy={copy} />}
-        </section>
-      )}
+        <TabsContent value="evidence" className="arbitrage-lab-panel">
+          <div className="arbitrage-lab-grid">
+            {report !== null ? <RunEvidence report={report} copy={copy} />
+              : reportError !== null ? <LabError message={reportError} />
+              : latestRun !== undefined || (overview === null && overviewError === null)
+                ? <p className="arbitrage-lab-note" role="status">{copy.reportLoading}</p>
+                : overviewError === null && <p className="arbitrage-lab-note">{copy.reportEmpty}</p>}
+          </div>
+        </TabsContent>
+      </Tabs>
     </main>
+  );
+}
+
+function LabError({ message }: { message: string }): React.JSX.Element {
+  return <p className="arbitrage-lab-error" role="alert"><AlertTriangle size={14} aria-hidden /> {message}</p>;
+}
+
+function OpportunityLeg({ leg }: { leg: ArbitrageOpportunityLeg }): React.JSX.Element {
+  const observedAt = new Date(leg.observedAt).toISOString();
+  return (
+    <td className="mono">
+      {leg.instrumentKey}<br />
+      <span className="arbitrage-lab-note">{leg.price} · {leg.venue}</span><br />
+      <time className="arbitrage-lab-note" dateTime={observedAt}>{observedAt}</time>
+    </td>
   );
 }
 
 function RunEvidence({ report, copy }: { report: RunReport; copy: ArbitrageCopy }): React.JSX.Element {
   const flat = Object.values(report.residualExposure).every((value) => Number(value) === 0);
+  const awaitingSettlement = report.status === "awaiting-settlement";
+  const settlementInstruments = awaitingSettlement ? report.risk.breaches
+    .filter((breach) => breach.startsWith(MISSING_SETTLEMENT))
+    .map((breach) => breach.slice(MISSING_SETTLEMENT.length)) : [];
   return (
     <>
       <div className="arbitrage-lab-card">
         <h2>{copy.net}</h2>
-        <p className="arbitrage-lab-pnl">{formatArbitrageAmount(report.pnl.netPnl, report.pnl.currency)}</p>
-        <p className="arbitrage-lab-status" data-ok={report.pnl.reconciled ? "true" : "false"} role="status">
-          {report.pnl.reconciled ? copy.reconciled : copy.notReconciled}
-          {report.pnl.note === null ? "" : ` — ${report.pnl.note}`}
-        </p>
+        <p className="arbitrage-lab-pnl">{report.pnl.netPnl === null ? copy.pnlUnavailable : formatArbitrageAmount(report.pnl.netPnl, report.pnl.currency)}</p>
+        {awaitingSettlement ? (
+          <p className="arbitrage-lab-status" data-ok="false" role="status">
+            {copy.awaitingSettlement} · {copy.settlementMissing}
+            {settlementInstruments.length > 0 && <> <span className="mono">{settlementInstruments.join(", ")}</span></>}
+          </p>
+        ) : (
+          <p className="arbitrage-lab-status" data-ok={report.pnl.reconciled ? "true" : "false"} role="status">
+            {report.pnl.reconciled ? copy.reconciled : copy.notReconciled}
+            {report.pnl.note === null ? "" : ` — ${report.pnl.note}`}
+          </p>
+        )}
         <dl className="arbitrage-lab-figures">
           <div><dt>{copy.fees}</dt><dd>{report.pnl.fees}</dd></div>
           <div><dt>{copy.funding}</dt><dd>{report.fundingEvents === 0 ? copy.fundingMissing : report.pnl.funding}</dd></div>

@@ -100,8 +100,8 @@ const fixtureAdapter: ExchangeAdapter = {
     return {
       symbol,
       timestamp: Date.now(),
-      bids: Array.from({ length: limit }, (_, index) => ({ price: current * (1 - (index + 1) * 0.0001), amount: 0.1 + index * 0.01 })),
-      asks: Array.from({ length: limit }, (_, index) => ({ price: current * (1 + (index + 1) * 0.0001), amount: 0.1 + index * 0.01 })),
+      bids: Array.from({ length: limit }, (_, index) => ({ price: Number((current * (1 - (index + 1) * 0.0001)).toFixed(2)), amount: (10 + index) / 100 })),
+      asks: Array.from({ length: limit }, (_, index) => ({ price: Number((current * (1 + (index + 1) * 0.0001)).toFixed(2)), amount: (10 + index) / 100 })),
     };
   },
   async fetchRecentTrades(symbol, limit = 24): Promise<RecentTrade[]> {
@@ -118,8 +118,13 @@ const fixtureAdapter: ExchangeAdapter = {
 };
 
 const isFixtureMode = process.env.NEWBEING_E2E_FIXTURES === "1" && process.env.NODE_ENV !== "production";
+
+export function isWebMarketFixture(exchange: ExchangeId): boolean {
+  return isFixtureMode && exchange === "binance";
+}
+
 export function getWebMarketAdapter(exchange: ExchangeId = "binance"): ExchangeAdapter {
-  if (isFixtureMode && exchange === "binance") return fixtureAdapter;
+  if (isWebMarketFixture(exchange)) return fixtureAdapter;
   return getExchangeAdapter(exchange);
 }
 
@@ -131,5 +136,5 @@ export { EXCHANGE_LABELS } from "./exchanges";
 import { EXCHANGE_LABELS } from "./exchanges";
 
 export function marketDataSourceLabel(exchange: ExchangeId = "binance"): string {
-  return isFixtureMode && exchange === "binance" ? "Deterministic test fixture" : `${EXCHANGE_LABELS[exchange]} via CCXT`;
+  return isWebMarketFixture(exchange) ? "Deterministic test fixture" : `${EXCHANGE_LABELS[exchange]} via CCXT`;
 }

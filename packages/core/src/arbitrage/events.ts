@@ -1,3 +1,4 @@
+import { ArbitrageValidationError } from "./math.js";
 import type { EventQualityIssue, EventQualityReport, MarketEvent, Provenance } from "./types.js";
 
 /** Decision visibility: an event is readable only once the local collector has
@@ -103,7 +104,7 @@ export function datasetProvenance(events: readonly MarketEvent[]): readonly Prov
 /** Fixture data is never a substitute for a failure: this is the only place a
  *  fixture may enter a real run, and the caller must label the result. */
 export function assertNoFixtureSubstitution(provenance: readonly Provenance[]): void {
-  if (provenance.includes("test-fixture") && provenance.includes("public-live")) {
-    throw new Error("A dataset cannot mix fixture and public events: a fixture cannot stand in for a failed read.");
+  if (provenance.includes("test-fixture") && provenance.some((source) => source !== "test-fixture")) {
+    throw new ArbitrageValidationError("A dataset cannot mix fixture events with other sources.");
   }
 }

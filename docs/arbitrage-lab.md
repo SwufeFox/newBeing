@@ -15,14 +15,14 @@ Route: `/arbitrage`. MCP exposes the same use cases through `list_arbitrage_*`, 
 | Multi-leg execution | order/cancel delay, post-only, partial fills, queue models (`trade-through`, `queue-position`, `depth-share`), late fills after a cancel request, remediation (`complete-missing`, `unwind-unhedged`, `hold-and-flag`) | `packages/core/src/arbitrage/engine.ts` |
 | Multi-account ledger | per-account cash, reserve, positions with average entry, fees, funding, borrow fees, optional margin input, per-account risk state | same file |
 | Reconciliation | single-currency net PnL must equal cash delta + position value delta; unmarked positions and mixed currencies report `null` with a reason | `reconcile` in the engine |
-| Markout | 30s / 5m / 15m samples, matured only when enough time has been revealed; never added to net PnL | engine `matureMarkouts` |
-| Bounded capture | public spot depth and native derivatives quotes, hard event/duration/byte budgets, cancellation, resumable without duplicating events, explicit failure on a public-read error | `packages/application/src/capture.ts` |
+| Markout | 30s / 5m / 15m samples in settlement currency, sized by the contract multiplier and kept separate from net PnL | engine `matureMarkouts` |
+| Bounded capture | public spot depth and native derivatives quotes, per-response receive time, event/duration/byte limits, cancellation, and retention of events recorded before a later public-read failure | `packages/application/src/capture.ts` |
 | Run persistence and resume | checkpoint every N events, event budget, resume re-derives the prefix and refuses a mismatched checkpoint | `runFrozenExperiment` |
 | UI | `/arbitrage`: Opportunities, Experiments, Evidence panels | `apps/web/src/components/arbitrage-lab.tsx` |
 
 ## Usage
 
-Capture a small public sample (bounded, real public reads only):
+The capture endpoint accepts a spot symbol, a derivative instrument ID, or both.
 
 ```sh
 curl -X POST http://127.0.0.1:3000/api/arbitrage/capture \
@@ -50,13 +50,14 @@ curl -X POST http://127.0.0.1:3000/api/arbitrage/runs -H 'Content-Type: applicat
 ## Binding rules
 
 - **Event visibility is local receive time.** A rule effective at 10:00, published at 10:02 and received at 10:03 is invisible before 10:03. `visiblePrefix` and the engine both key on `observedAt`.
-- **No invented prices.** A fill needs a recorded book level, recorded print or recorded quote. A market order with no book and no mark does not fill, and a position without a mark keeps net PnL `null` instead of valuing it at zero.
-- **Lot rules are instrument rules.** A leg below `minimumQuantity` or off `quantityStep` is rejected at freeze time; the engine never fills a fractional size the venue could not place.
+- **Recorded liquidity.** Book and trade fills share the available quantity across orders. Quote-only market fills use the observed ask for buys and bid for sells. Valuation can use a recorded mark or index. A modeled terminal close requires a recorded mark. Opportunity rows pair books received within 30 seconds and expose both receive times.
+- **Lot rules are instrument rules.** Before matching, the engine rejects a leg below `minimumQuantity` or off `quantityStep` and rounds partial fills down to the venue's quantity step.
 - **No atomicity assumption.** Each leg fills independently; the engine never cancels or back-dates a fill. Exposure includes unconfirmed orders when the spec says so.
 - **Accounts are separate.** An underfunded account buys only what its own cash covers; another account's profit or balance is never transferred.
 - **Currencies are separate.** USDT, USDC, USD1 and USD are never merged. Multi-currency capital needs an observed FX input, and mixed-settlement reports have `netPnl: null`.
 - **No funding invention.** Funding applies only from recorded `funding-settlement` events, only to perpetual/future exposure. `assumed` funding is rejected at freeze time.
 - **Fixtures never substitute.** `test-fixture` provenance is accepted for flow tests only; a mixed fixture/public dataset is refused, and a public read failure fails the capture.
+- **Dataset quality gates execution.** Imports can retain a quality report for inspection. An invalid dataset cannot back an opportunity or frozen run. Freeze selects the rule visible at the sample start, and later runs resolve that exact rule hash.
 - **Implementation drift is detected.** `arbitrageImplementationHash()` walks all compiled JS under `@newbeing/core/dist` and `@newbeing/application/dist`, so a change in the event engine, matching model or normalization invalidates a frozen spec rather than silently reproducing a different number. The existing spot `researchImplementationHash()` and historical research results are unchanged.
 - **Replay stays authoritative.** Arbitrage routes and MCP tools refuse while a frozen Replay owns the workspace.
 
@@ -64,9 +65,11 @@ curl -X POST http://127.0.0.1:3000/api/arbitrage/runs -H 'Content-Type: applicat
 
 - Queue models are declared assumptions. Fewer fills is not automatically more conservative; `depth-share` and `queue-position` can produce different fill sets from the same events, and the report exposes which model ran.
 - Derivative margin is a local input, not an exchange liquidation engine. Liquidation safety is **not modelled**: `margin: null` in a report means the input was absent, and a local shortfall is a warning, not proof a real account would survive.
+- With `official-settlement`, a report with open positions awaiting a recorded settlement reports `awaiting-settlement` and identifies the affected instruments.
 - Carrying-cost research uses recorded funding only; a dataset with no settlement events reports `fundingEvents: 0` and an explicit missing-input note.
 - Options and inverse contracts are not modelled by this engine.
 - Markout is a diagnostic. It never changes the reconciled result.
+- Run lists carry summaries. Retrieve a saved report with `GET /api/arbitrage/runs?runId=…` or the `get_arbitrage_run` MCP tool.
 
 ## Tests
 

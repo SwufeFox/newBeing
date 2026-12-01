@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { drizzle, type BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import * as schema from "./schema.js";
 
-export type NewBeingDatabase = BetterSQLite3Database<typeof schema>;
+export type NewBeingDatabase = BetterSQLite3Database<typeof schema> & { $client: Database.Database };
 
 export function storageDirectory(): string {
   const configured = process.env.NEWBEING_DATA_DIR;
@@ -125,6 +125,7 @@ function migrateSchema(sqlite: Database.Database): void {
       observed_at INTEGER NOT NULL, created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS instrument_specs_lookup_idx ON instrument_specs(venue, underlying, effective_at DESC);
+    CREATE INDEX IF NOT EXISTS instrument_specs_content_hash_idx ON instrument_specs(content_hash);
     CREATE TABLE IF NOT EXISTS arbitrage_experiments (
       spec_id TEXT PRIMARY KEY, parent_spec_id TEXT, dataset_id TEXT NOT NULL, hypothesis TEXT NOT NULL,
       payload TEXT NOT NULL, created_at TEXT NOT NULL

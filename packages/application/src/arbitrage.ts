@@ -1,14 +1,17 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Decimal } from "decimal.js";
 import {
-  ArbitrageEngine, arbDecimal, arbString, canonicalJson, type BasketLeg, type BasketPolicy, type CapitalAllocation,
+  ArbitrageEngine, arbDecimal, arbString, assertNoFixtureSubstitution, canonicalJson,
+  type BasketLeg, type BasketPolicy, type CapitalAllocation, type EventDatasetManifest,
   type ExecutionModel, type ExperimentSpec, type FalsificationCondition, type InstrumentSpecVersion,
-  type MarketEvent, type RunCheckpoint, type RunReport, type TerminalPolicy,
+  type MarketEvent, type Provenance, type RunCheckpoint, type RunReport, type TerminalPolicy,
 } from "@newbeing/core";
 import {
-  getExperimentSpec, getInstrumentSpec, getRunCheckpoint, getRunReport, instrumentContentHash,
-  listEventDatasets, listExperimentSpecs, listRuns, loadEventDataset, saveExperimentSpec,
-  saveRunCheckpoint, saveRunReport,
+  getExperimentSpec as readExperimentSpec, getInstrumentSpec, getInstrumentSpecByHash,
+  getRunCheckpoint as readRunCheckpoint, getRunReport as readRunReport, instrumentContentHash,
+  listEventDatasets as readEventDatasets, listExperimentSpecs as readExperimentSpecs,
+  listInstrumentSpecs as readInstrumentSpecs, listRuns as readRuns, loadEventDataset as readEventDataset,
+  saveExperimentSpec, saveRunCheckpoint, saveRunReport,
 } from "@newbeing/storage";
 import { arbitrageImplementationHash, hashInput } from "./implementation.js";
 import { assertResearchAvailable, ResearchError } from "./research-inputs.js";
@@ -31,19 +34,42 @@ export interface ExperimentDraft {
 
 export * from "./implementation.js";
 
+export function assertArbitrageAvailable(): void {
+  assertResearchAvailable("Arbitrage research is disabled while Replay is active, to avoid exposing future-derived results.");
+}
+
+function requireUsableDataset(manifest: EventDatasetManifest, source?: Provenance): void {
+  if (!manifest.quality.usable) {
+    throw new ResearchError("This event dataset contains invalid events and cannot back research.", 422, {
+      code: "ARBITRAGE_DATASET_INVALID",
+      nextAction: "Inspect the dataset quality report and import a valid event stream.",
+    });
+  }
+  assertNoFixtureSubstitution(manifest.provenance);
+  if (source !== undefined && !manifest.provenance.includes(source)) {
+    throw new ResearchError("The experiment's declared provenance is missing from the recorded dataset.", 422);
+  }
+}
+
 /**
  * Freeze a draft into an immutable spec bound to verified dataset and rule contents.
  * Any change to an effective field yields a different spec ID, so a modified
  * experiment is a new experiment rather than a silent overwrite.
  */
 export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: () => number } = {}): ExperimentSpec {
-  assertResearchAvailable();
+  assertArbitrageAvailable();
   const now = dependencies.now?.() ?? Date.now();
-  const dataset = loadEventDataset(draft.datasetId);
+  const { manifest } = readEventDataset(draft.datasetId);
+  requireUsableDataset(manifest, draft.evidence.dataset);
+  const sample = draft.sample ?? manifest.range;
+  if (sample.endAt <= sample.startAt) throw new ResearchError("Experiment sample range is empty.", 422);
+  if (sample.startAt < manifest.range.startAt || sample.endAt > manifest.range.endAt) {
+    throw new ResearchError("Experiment sample extends beyond the frozen dataset; future events cannot be included.", 422);
+  }
   if (draft.instrumentKeys.length === 0) throw new ResearchError("An experiment must reference at least one instrument spec.", 422);
   const instruments = draft.instrumentKeys.map((key): { key: string; contentHash: string; spec: InstrumentSpecVersion } => {
-    const spec = getInstrumentSpec(key);
-    if (!spec) throw new ResearchError(`Instrument spec ${key} is not published locally; a run cannot invent rules.`, 422);
+    const spec = getInstrumentSpec(key, sample.startAt);
+    if (!spec) throw new ResearchError(`Instrument spec ${key} is unavailable at the start of the experiment sample.`, 422);
     return { key, contentHash: instrumentContentHash(spec), spec };
   });
   const declared = new Map(instruments.map((entry) => [entry.key, entry.spec]));
@@ -66,11 +92,6 @@ export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: (
   }
   if (draft.evidence.depth === "missing" && draft.execution.queueModel !== "trade-through") {
     throw new ResearchError("A queue model needs recorded depth; without it only quote-quality research is possible.", 422);
-  }
-  const sample = draft.sample ?? { startAt: dataset.manifest.range.startAt, endAt: dataset.manifest.range.endAt };
-  if (sample.endAt <= sample.startAt) throw new ResearchError("Experiment sample range is empty.", 422);
-  if (sample.startAt < dataset.manifest.range.startAt || sample.endAt > dataset.manifest.range.endAt) {
-    throw new ResearchError("Experiment sample extends beyond the frozen dataset; future events cannot be included.", 422);
   }
   const { hash, components } = arbitrageImplementationHash();
   const base: Omit<ExperimentSpec, "specId"> = {
@@ -114,9 +135,8 @@ export function loadFrozenSpec(specId: string): ExperimentSpec {
 function loadBoundInstruments(spec: ExperimentSpec): Record<string, InstrumentSpecVersion> {
   const instruments: Record<string, InstrumentSpecVersion> = {};
   for (const ref of spec.instruments) {
-    const instrument = getInstrumentSpec(ref.key);
-    if (!instrument) throw new ResearchError(`Instrument spec ${ref.key} is missing from local storage.`, 409);
-    if (instrumentContentHash(instrument) !== ref.contentHash) throw new ResearchError(`Instrument spec ${ref.key} no longer matches the frozen content hash.`, 409);
+    const instrument = getInstrumentSpecByHash(ref.key, ref.contentHash);
+    if (!instrument) throw new ResearchError(`Frozen instrument spec ${ref.key} with hash ${ref.contentHash} is unavailable.`, 409);
     instruments[ref.key] = instrument;
   }
   return instruments;
@@ -141,10 +161,10 @@ export interface RunOptions {
  * checkpoint differs, so a crash cannot double-apply a fill, fee or settlement.
  */
 export function runFrozenExperiment(specId: string, options: RunOptions = {}): RunReport {
-  assertResearchAvailable();
   const spec = loadFrozenSpec(specId);
   const instruments = loadBoundInstruments(spec);
-  const dataset = loadEventDataset(spec.datasetId);
+  const dataset = readEventDataset(spec.datasetId);
+  requireUsableDataset(dataset.manifest, spec.evidence.dataset);
   const events = dataset.events.filter((event) => event.observedAt >= spec.sample.startAt && event.observedAt <= spec.sample.endAt);
   if (events.length === 0) throw new ResearchError("The frozen dataset has no events inside the experiment sample.", 422);
 
@@ -180,7 +200,10 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
   }
 
   const report = engine.finish(spec.sample.endAt);
-  const existing = getRunReport(report.runId);
+  // The core supplies canonical identity material. Persist its digest so a run list
+  // does not have to carry a second copy of each report inside the ID.
+  report.outcomeId = `sha256:${createHash("sha256").update(report.outcomeId, "utf8").digest("hex")}`;
+  const existing = readRunReport(report.runId);
   if (existing && existing.outcomeId !== report.outcomeId) {
     throw new ResearchError("Replaying the frozen experiment produced a different outcome; the implementation or inputs changed.", 409, {
       code: "ARBITRAGE_OUTCOME_DRIFT",
@@ -210,7 +233,13 @@ function replayToCheckpoint(engine: ArbitrageEngine, events: readonly MarketEven
   return cursor + 1;
 }
 
-export interface RecordedOpportunityLeg { instrumentKey: string; venue: string; price: string; quantityUnits: string }
+export interface RecordedOpportunityLeg {
+  instrumentKey: string;
+  venue: string;
+  price: string;
+  quantityUnits: string;
+  observedAt: number;
+}
 export interface RecordedOpportunity {
   buy: RecordedOpportunityLeg;
   sell: RecordedOpportunityLeg;
@@ -221,67 +250,99 @@ export interface RecordedOpportunity {
   feeBasis: string;
 }
 
+const MAX_OPPORTUNITY_SKEW_MS = 30_000;
+
 /**
  * Best executable cross-leg spread that the recorded book snapshots actually show.
  *
- * Prices come from recorded depth, size is bounded by the depth present, and the pair
- * is only compared when both legs settle in one currency. Fees are applied only when
- * the caller supplies both taker rates; otherwise the spread is reported as gross and
- * says so, instead of presenting a zero-fee number as net.
+ * Prices and sizes come from recorded depth. Both venues must quote and settle in
+ * the same currencies and the snapshots must have been received close together.
+ * Fees are applied only when the caller supplies both taker rates.
  */
 export function recordedOpportunities(datasetId: string, fees?: { buyTakerFee: string; sellTakerFee: string }): RecordedOpportunity[] {
-  const dataset = loadEventDataset(datasetId);
-  const tops = new Map<string, { bid: { price: string; quantity: string }; ask: { price: string; quantity: string }; at: number }>();
+  assertArbitrageAvailable();
+  const dataset = readEventDataset(datasetId);
+  requireUsableDataset(dataset.manifest);
+  type SnapshotTop = { observedAt: number; venue: MarketEvent["venue"]; bid: { price: string; quantity: string }; ask: { price: string; quantity: string } };
+  const tops = new Map<string, SnapshotTop>();
   for (const event of dataset.events) {
     if (event.payload.kind !== "book-snapshot") continue;
     const bid = event.payload.bids[0];
     const ask = event.payload.asks[0];
-    if (!bid || !ask) continue;
-    tops.set(event.instrumentKey, { bid: { price: bid.price, quantity: bid.quantity }, ask: { price: ask.price, quantity: ask.quantity }, at: event.observedAt });
+    if (event.quality !== "ok" || !bid || !ask) {
+      tops.delete(event.instrumentKey);
+      continue;
+    }
+    tops.set(event.instrumentKey, { observedAt: event.observedAt, venue: event.venue, bid, ask });
   }
-  const specifications = new Map([...tops.keys()].flatMap((key) => {
-    const spec = getInstrumentSpec(key);
-    return spec ? [[key, spec] as const] : [];
-  }));
-  const groups = new Map<string, string[]>();
-  for (const key of specifications.keys()) {
-    const spec = specifications.get(key)!;
-    const list = groups.get(spec.underlying) ?? [];
-    list.push(key);
-    groups.set(spec.underlying, list);
+  interface Top {
+    buy: RecordedOpportunityLeg;
+    sell: RecordedOpportunityLeg;
+    askPrice: Decimal;
+    bidPrice: Decimal;
+    askUnits: Decimal;
+    bidUnits: Decimal;
   }
-  const items: RecordedOpportunity[] = [];
+  const groups = new Map<string, Top[]>();
+  for (const [key, snapshot] of tops) {
+    const spec = getInstrumentSpec(key, snapshot.observedAt);
+    if (!spec || spec.venue !== snapshot.venue) continue;
+    const { bid, ask } = snapshot;
+    const bidPrice = arbDecimal(bid.price, "bid");
+    const askPrice = arbDecimal(ask.price, "ask");
+    const multiplier = arbDecimal(spec.contractMultiplier, "multiplier");
+    const bidUnits = arbDecimal(bid.quantity, "bid size").times(multiplier);
+    const askUnits = arbDecimal(ask.quantity, "ask size").times(multiplier);
+    if (bidPrice.lte(0) || askPrice.lt(bidPrice) || bidUnits.lte(0) || askUnits.lte(0)) continue;
+    const leg = { instrumentKey: key, venue: spec.venue, observedAt: snapshot.observedAt };
+    const groupKey = `${spec.underlying}:${spec.quoteCurrency}:${spec.settlementCurrency}`;
+    const group = groups.get(groupKey) ?? [];
+    group.push({
+      buy: { ...leg, price: ask.price, quantityUnits: arbString(askUnits) },
+      sell: { ...leg, price: bid.price, quantityUnits: arbString(bidUnits) },
+      askPrice, bidPrice, askUnits, bidUnits,
+    });
+    groups.set(groupKey, group);
+  }
+  const items: Array<{ opportunity: RecordedOpportunity; spread: Decimal }> = [];
   const buyFee = fees === undefined ? null : arbDecimal(fees.buyTakerFee, "buy taker fee");
   const sellFee = fees === undefined ? null : arbDecimal(fees.sellTakerFee, "sell taker fee");
-  for (const keys of groups.values()) {
-    for (const buyKey of keys) {
-      for (const sellKey of keys) {
-        if (buyKey === sellKey) continue;
-        const buySpec = specifications.get(buyKey)!;
-        const sellSpec = specifications.get(sellKey)!;
-        if (buySpec.settlementCurrency !== sellSpec.settlementCurrency) continue;
-        const buy = tops.get(buyKey)!;
-        const sell = tops.get(sellKey)!;
-        const ask = arbDecimal(buy.ask.price, "ask");
-        const bid = arbDecimal(sell.bid.price, "bid");
-        const gross = bid.minus(ask);
-        const net = buyFee !== null && sellFee !== null ? gross.minus(ask.times(buyFee)).minus(bid.times(sellFee)) : null;
-        const buyUnits = arbDecimal(buy.ask.quantity, "quantity").times(arbDecimal(buySpec.contractMultiplier, "multiplier"));
-        const sellUnits = arbDecimal(sell.bid.quantity, "quantity").times(arbDecimal(sellSpec.contractMultiplier, "multiplier"));
+  const feeBasis = buyFee === null || sellFee === null ? "fees not applied" : `${arbString(buyFee)} / ${arbString(sellFee)}`;
+  for (const group of groups.values()) {
+    for (const buyer of group) {
+      for (const seller of group) {
+        if (buyer.buy.venue === seller.sell.venue || Math.abs(buyer.buy.observedAt - seller.sell.observedAt) > MAX_OPPORTUNITY_SKEW_MS) continue;
+        const gross = seller.bidPrice.minus(buyer.askPrice);
+        const net = buyFee !== null && sellFee !== null
+          ? gross.minus(buyer.askPrice.times(buyFee)).minus(seller.bidPrice.times(sellFee)) : null;
         items.push({
-          buy: { instrumentKey: buyKey, venue: buySpec.venue, price: buy.ask.price, quantityUnits: arbString(buyUnits) },
-          sell: { instrumentKey: sellKey, venue: sellSpec.venue, price: sell.bid.price, quantityUnits: arbString(sellUnits) },
-          grossSpread: arbString(gross),
-          netSpread: net === null ? null : arbString(net),
-          executableUnits: arbString(Decimal.min(buyUnits, sellUnits)),
-          observedAt: Math.min(buy.at, sell.at),
-          feeBasis: net === null ? "fees not applied" : `${arbString(buyFee!)} / ${arbString(sellFee!)}`,
+          spread: net ?? gross,
+          opportunity: {
+            buy: buyer.buy, sell: seller.sell,
+            grossSpread: arbString(gross), netSpread: net === null ? null : arbString(net),
+            executableUnits: arbString(Decimal.min(buyer.askUnits, seller.bidUnits)),
+            observedAt: Math.max(buyer.buy.observedAt, seller.sell.observedAt), feeBasis,
+          },
         });
       }
     }
   }
-  return items.sort((left, right) => Number(right.netSpread ?? right.grossSpread) - Number(left.netSpread ?? left.grossSpread)).slice(0, 40);
+  return items.sort((left, right) => right.spread.comparedTo(left.spread)).slice(0, 40).map(({ opportunity }) => opportunity);
 }
 
-export { listEventDatasets, listExperimentSpecs, listRuns, getRunReport, getRunCheckpoint, getExperimentSpec };
+function guardedArbitrageRead<Args extends unknown[], Value>(read: (...args: Args) => Value): (...args: Args) => Value {
+  return (...args) => {
+    assertArbitrageAvailable();
+    return read(...args);
+  };
+}
+
+export const listEventDatasets = guardedArbitrageRead(readEventDatasets);
+export const loadEventDataset = guardedArbitrageRead(readEventDataset);
+export const listInstrumentSpecs = guardedArbitrageRead(readInstrumentSpecs);
+export const listExperimentSpecs = guardedArbitrageRead(readExperimentSpecs);
+export const getExperimentSpec = guardedArbitrageRead(readExperimentSpec);
+export const listRuns = guardedArbitrageRead(readRuns);
+export const getRunReport = guardedArbitrageRead(readRunReport);
+export const getRunCheckpoint = guardedArbitrageRead(readRunCheckpoint);
 export { canonicalJson };

@@ -5,9 +5,9 @@ import path from "node:path";
 import type { BasketLeg, CapitalAllocation, ExperimentSpec, InstrumentSpecVersion, MarketEvent } from "@newbeing/core";
 import {
   closeDatabaseForTests, getRunCheckpoint, getRunReport, instrumentContentHash, listRuns,
-  loadEventDataset, saveEventDataset, saveInstrumentSpec, saveRunCheckpoint,
+  getInstrumentSpecVersion, loadEventDataset, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
 } from "@newbeing/storage";
-import { arbitrageImplementationHash, freezeExperiment, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
+import { arbitrageImplementationHash, freezeExperiment, recordedOpportunities, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
 
 const T0 = 1_760_000_000_000;
 const MINUTE = 60_000;
@@ -93,6 +93,7 @@ describe("frozen arbitrage experiment", () => {
     const first = runFrozenExperiment(spec.specId);
     const second = runFrozenExperiment(spec.specId);
     expect(second.outcomeId).toBe(first.outcomeId);
+    expect(second.outcomeId).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(second.pnl.netPnl).toBe(first.pnl.netPnl);
     expect(first.legs.map((leg) => [leg.clientOrderId, leg.filled])).toEqual([["spot-buy", "1"], ["perp-sell", "100"]]);
     // buy 1 @100 and sell 1 BTC @100 (100 contracts x 0.01), taker fees on both sides.
@@ -111,11 +112,14 @@ describe("frozen arbitrage experiment", () => {
     expect(report.accounts.map((account) => account.account)).toEqual(["binance-cash", "okx-margin"]);
   });
 
-  it("does not silently re-label an existing run when the outcome differs", () => {
+  it("lists saved runs with their outcome identity and report availability", () => {
     const { spec } = frozen();
     const report = runFrozenExperiment(spec.specId);
     expect(getRunReport(report.runId)?.outcomeId).toBe(report.outcomeId);
-    expect(listRuns().map((run) => run.runId)).toEqual([spec.specId]);
+    expect(listRuns()).toEqual([{
+      runId: spec.specId, specId: spec.specId, outcomeId: report.outcomeId,
+      status: "completed", createdAt: report.createdAt, hasReport: true,
+    }]);
   });
 
   it("resumes an interrupted run without re-applying fills, fees or funding", () => {
@@ -178,5 +182,43 @@ describe("frozen arbitrage experiment", () => {
     expect(loaded.events).toHaveLength(5);
     expect(loaded.manifest.quality.usable).toBe(true);
     expect(instrumentContentHash(rule("binance:BTCUSDT-spot", "binance", "BTCUSDT", { marketType: "spot", quantityUnit: "base" }))).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it("reruns with the frozen rules after a later venue revision", () => {
+    const { spec, datasetId } = frozen();
+    const original = runFrozenExperiment(spec.specId);
+    const spot = getInstrumentSpecVersion("binance:BTCUSDT", 1)!;
+    const perp = getInstrumentSpecVersion("okx:BTC-USDT-SWAP", 1)!;
+    saveInstrumentSpec({
+      ...spot, version: 2, minimumQuantity: "2", effectiveAt: T0 + 3 * MINUTE,
+      source: { ...spot.source, observedAt: T0 + 3 * MINUTE },
+    });
+    expect(runFrozenExperiment(spec.specId).outcomeId).toBe(original.outcomeId);
+    const backdated = freezeExperiment(draft(datasetId, spot, perp));
+    expect(runFrozenExperiment(backdated.specId).legs[0]?.filled).toBe("1");
+  });
+
+  it("keeps duplicate events inspectable and refuses them at freeze and run", () => {
+    const { spec, datasetId } = frozen();
+    const { events } = loadEventDataset(datasetId);
+    const invalid = saveEventDataset([events[0]!, ...events]);
+    expect(invalid.quality.usable).toBe(false);
+    const spot = getInstrumentSpecVersion("binance:BTCUSDT", 1)!;
+    const perp = getInstrumentSpecVersion("okx:BTC-USDT-SWAP", 1)!;
+    expect(() => freezeExperiment(draft(invalid.datasetId, spot, perp))).toThrow(/contains invalid events/);
+    const oldSpecId = `sha256:${"e".repeat(64)}`;
+    saveExperimentSpec({ ...spec, specId: oldSpecId, datasetId: invalid.datasetId });
+    expect(() => runFrozenExperiment(oldSpecId)).toThrow(/contains invalid events/);
+  });
+
+  it("uses only time-aligned order books to report cross-venue depth", () => {
+    const { datasetId } = frozen();
+    const opportunity = recordedOpportunities(datasetId).find((row) => row.buy.venue === "binance");
+    expect(opportunity).toMatchObject({ grossSpread: "1", executableUnits: "5", buy: { observedAt: T0 }, sell: { observedAt: T0 } });
+    const { events } = loadEventDataset(datasetId);
+    const aligned = saveEventDataset([events[0]!, { ...events[1]!, observedAt: T0 + 1_000, exchangeTime: T0 + 1_000 }]);
+    expect(recordedOpportunities(aligned.datasetId)[0]?.observedAt).toBe(T0 + 1_000);
+    const unmatched = saveEventDataset([events[0]!, { ...events[1]!, observedAt: T0 + MINUTE, exchangeTime: T0 + MINUTE }]);
+    expect(recordedOpportunities(unmatched.datasetId)).toEqual([]);
   });
 });

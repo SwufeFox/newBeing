@@ -163,7 +163,9 @@ export const instrumentSpecs = sqliteTable("instrument_specs", {
   effectiveAt: integer("effective_at").notNull(),
   observedAt: integer("observed_at").notNull(),
   createdAt: text("created_at").notNull(),
-});
+}, (table) => ({
+  contentHashIdx: index("instrument_specs_content_hash_idx").on(table.contentHash),
+}));
 
 export const arbitrageExperiments = sqliteTable("arbitrage_experiments", {
   specId: text("spec_id").primaryKey(),

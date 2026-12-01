@@ -1,8 +1,8 @@
 import { Decimal } from "decimal.js";
 import { canonicalJson } from "../canonical.js";
-import { allocateFill, arbDecimal, arbString, executionCosts, ArbitrageValidationError } from "./math.js";
+import { ARB_PRECISION, arbDecimal, arbString, executionCosts, ArbitrageValidationError } from "./math.js";
 import type {
-  AccountLedger, EventDatasetManifest, ExperimentSpec, InstrumentSpecVersion,
+  AccountLedger, BookLevel, EventDatasetManifest, ExperimentSpec, InstrumentSpecVersion,
   LegExecutionReport, MarketEvent, MarkoutSample, PnlReconciliation, Provenance,
   RunCheckpoint, RunReport, VenueId,
 } from "./types.js";
@@ -16,8 +16,9 @@ export const MATCHING_MODEL = "event-book-queue/v1";
 export const NORMALIZATION_MODEL = "instrument-spec-multiplier/v1";
 export const FEE_MODEL = "explicit-maker-taker/v1";
 
-interface EngineBookLevel { price: Decimal; quantity: Decimal }
-interface EngineBook { bids: EngineBookLevel[]; asks: EngineBookLevel[]; updatedAt: number }
+interface EngineBookLevel { price: Decimal; quantity: Decimal; observedQuantity: Decimal }
+interface EngineBook { bids: EngineBookLevel[]; asks: EngineBookLevel[] }
+interface EngineQuote { bid: Decimal | null; ask: Decimal | null }
 
 interface WorkingOrder {
   clientOrderId: string;
@@ -37,8 +38,7 @@ interface WorkingOrder {
   lateReports: number;
   /** Quantity resting ahead of this order under the queue-position model. */
   queueAhead: Decimal;
-  /** True once an aggressive order has been matched against the book at least once. */
-  aggressed: boolean;
+  activated: boolean;
   remediation: boolean;
 }
 
@@ -89,9 +89,12 @@ export interface EngineState {
   orders: WorkingOrder[];
   accounts: EngineAccountState[];
   books: Record<string, EngineBook>;
+  quotes: Record<string, EngineQuote>;
   marks: Record<string, Decimal>;
+  indices: Record<string, Decimal>;
   fills: FillRecord[];
   fundingApplied: Set<string>;
+  tradesSeen: Set<string>;
   settlementApplied: Set<string>;
   provenance: Set<Provenance>;
   unhedgedSince: number | null;
@@ -99,7 +102,7 @@ export interface EngineState {
   maxNakedTimeMs: number;
   breaches: Set<string>;
   markoutSamples: MarkoutSample[];
-  pendingMarkouts: Array<{ instrumentKey: string; at: number; side: "buy" | "sell"; price: Decimal; quantity: Decimal; horizonMs: number }>;
+  pendingMarkouts: Array<{ instrumentKey: string; at: number; side: "buy" | "sell"; price: Decimal; baseQuantity: Decimal; horizonMs: number }>;
   eventsSeen: number;
 }
 
@@ -111,6 +114,7 @@ export interface EngineInput {
 }
 
 const MARKOUT_HORIZONS_MS = [30_000, 300_000, 900_000] as const;
+const SMALLEST_FILL_STEP = new D(10).pow(-ARB_PRECISION.quantityDecimals);
 
 /** Deterministic replay of recorded events. No clock, network or randomness is read;
  *  every timestamp comes from an event's `observedAt`. */
@@ -140,9 +144,12 @@ export class ArbitrageEngine {
         margin: null,
       })),
       books: {},
+      quotes: {},
       marks: {},
+      indices: {},
       fills: [],
       fundingApplied: new Set(),
+      tradesSeen: new Set(),
       settlementApplied: new Set(),
       provenance: new Set(input.events.map((event) => event.provenance)),
       unhedgedSince: null,
@@ -228,7 +235,7 @@ export class ArbitrageEngine {
         side: leg.side, limitPrice, quantity, filled: ZERO, postOnly: leg.postOnly,
         liveAt: at + spec.execution.orderDelayMs, cancelRequestedAt: null, cancelAt: null,
         status: "pending", reasons: [], fees: ZERO, lateReports: 0, queueAhead: ZERO,
-        aggressed: false, remediation: false,
+        activated: false, remediation: false,
       });
       // An unconfirmed order already commits capital in its own account, so no other
       // leg can spend it and a failed leg leaves a visible shortfall.
@@ -254,45 +261,20 @@ export class ArbitrageEngine {
     this.state.eventsSeen += 1;
     this.state.lastObservedAt = event.observedAt;
     this.state.provenance.add(event.provenance);
-    this.activateOrders(event.observedAt);
     this.expireCancels(event.observedAt);
-    this.matureMarkouts(event.observedAt);
+    // Keep exact-time samples pending until all events at this timestamp are visible.
+    this.matureMarkouts(event.observedAt, false);
+    const liquidityUpdated = this.revealLiquidity(event);
+    this.matchLiveOrders(event.observedAt, liquidityUpdated ? event.instrumentKey : undefined);
     switch (event.payload.kind) {
-      case "book-snapshot": {
-        this.state.books[event.instrumentKey] = {
-          bids: event.payload.bids.map((level) => ({ price: arbDecimal(level.price, "bid price"), quantity: arbDecimal(level.quantity, "bid quantity") })).sort((a, b) => b.price.comparedTo(a.price)),
-          asks: event.payload.asks.map((level) => ({ price: arbDecimal(level.price, "ask price"), quantity: arbDecimal(level.quantity, "ask quantity") })).sort((a, b) => a.price.comparedTo(b.price)),
-          updatedAt: event.observedAt,
-        };
-        this.matchAggressive(event.instrumentKey, event.observedAt);
-        break;
-      }
-      case "book-delta": {
-        const book = this.state.books[event.instrumentKey];
-        if (!book) { this.state.breaches.add(`DELTA_WITHOUT_SNAPSHOT:${event.instrumentKey}`); break; }
-        const isBid = event.payload.side === "bid";
-        const side = isBid ? book.bids : book.asks;
-        const price = arbDecimal(event.payload.price, "delta price");
-        const quantity = arbDecimal(event.payload.quantity, "delta quantity");
-        const index = side.findIndex((level) => level.price.eq(price));
-        if (quantity.isZero()) { if (index >= 0) side.splice(index, 1); }
-        else if (index >= 0) side[index] = { price, quantity };
-        else side.push({ price, quantity });
-        side.sort((a, b) => (isBid ? b.price.comparedTo(a.price) : a.price.comparedTo(b.price)));
-        this.matchAggressive(event.instrumentKey, event.observedAt);
-        break;
-      }
       case "trade":
         this.matchTrade(event);
         break;
-      case "quote":
-        if (event.payload.bid !== null) this.state.marks[event.instrumentKey] = arbDecimal(event.payload.bid, "bid");
-        if (event.payload.ask !== null) this.state.marks[event.instrumentKey] = arbDecimal(event.payload.ask, "ask");
-        this.matchQuote(event);
-        break;
       case "mark":
-      case "index":
         this.state.marks[event.instrumentKey] = arbDecimal(event.payload.price, "mark");
+        break;
+      case "index":
+        this.state.indices[event.instrumentKey] = arbDecimal(event.payload.price, "index");
         break;
       case "funding-settlement":
         this.applyFunding(event);
@@ -310,6 +292,56 @@ export class ArbitrageEngine {
     this.refreshExposure(event.observedAt);
   }
 
+  private revealLiquidity(event: MarketEvent): boolean {
+    const { instrumentKey, payload } = event;
+    switch (payload.kind) {
+      case "book-snapshot": {
+        const readLevel = (level: BookLevel): EngineBookLevel => {
+          const quantity = arbDecimal(level.quantity, "book quantity");
+          return { price: arbDecimal(level.price, "book price"), quantity, observedQuantity: quantity };
+        };
+        this.state.books[instrumentKey] = {
+          bids: payload.bids.map(readLevel).sort((a, b) => b.price.comparedTo(a.price)),
+          asks: payload.asks.map(readLevel).sort((a, b) => a.price.comparedTo(b.price)),
+        };
+        return true;
+      }
+      case "book-delta": {
+        const book = this.state.books[instrumentKey];
+        if (!book) {
+          this.state.breaches.add(`DELTA_WITHOUT_SNAPSHOT:${instrumentKey}`);
+          return false;
+        }
+        const isBid = payload.side === "bid";
+        const side = isBid ? book.bids : book.asks;
+        const price = arbDecimal(payload.price, "delta price");
+        const quantity = arbDecimal(payload.quantity, "delta quantity");
+        const index = side.findIndex((level) => level.price.eq(price));
+        const level = side[index];
+        if (level) {
+          if (quantity.isZero()) side.splice(index, 1);
+          else {
+            // A delta is an absolute size. Only an increase reveals additional depth.
+            level.quantity = D.max(ZERO, level.quantity.plus(quantity.minus(level.observedQuantity)));
+            level.observedQuantity = quantity;
+          }
+        } else if (quantity.gt(0)) {
+          side.push({ price, quantity, observedQuantity: quantity });
+          side.sort((a, b) => isBid ? b.price.comparedTo(a.price) : a.price.comparedTo(b.price));
+        }
+        return true;
+      }
+      case "quote":
+        this.state.quotes[instrumentKey] = {
+          bid: payload.bid === null ? null : arbDecimal(payload.bid, "quote bid"),
+          ask: payload.ask === null ? null : arbDecimal(payload.ask, "quote ask"),
+        };
+        return true;
+      default:
+        return false;
+    }
+  }
+
   private marketPrice(instrumentKey: string): Decimal {
     const book = this.state.books[instrumentKey];
     if (book && book.bids.length && book.asks.length) return book.bids[0]!.price.plus(book.asks[0]!.price).div(2);
@@ -318,153 +350,137 @@ export class ArbitrageEngine {
     return ZERO;
   }
 
-  private activateOrders(at: number): void {
-    for (const order of this.state.orders) {
-      if (order.status !== "pending" || at < order.liveAt) continue;
-      if (order.limitPrice !== null) {
-        const book = this.state.books[order.instrumentKey];
-        if (book && this.state.spec.execution.queueModel === "queue-position") {
-          const levels = order.side === "buy" ? book.bids : book.asks;
-          const level = levels.find((entry) => entry.price.eq(order.limitPrice!));
-          order.queueAhead = level ? level.quantity : ZERO;
-        }
-        if (order.postOnly && this.crossesMarket(order)) {
-          order.status = "rejected";
-          order.reasons.push("POST_ONLY_WOULD_CROSS");
-          this.releaseReserve(order);
-          continue;
-        }
-      }
-      // A live order with no crossed level yet waits; a market order with a book or
-      // quote takes liquidity now. Neither path invents a price.
-      if (this.marketable(order)) this.aggress(order, at);
-    }
+  private valuationMark(instrumentKey: string): Decimal | undefined {
+    return this.state.marks[instrumentKey] ?? this.state.indices[instrumentKey];
   }
 
-  /** True when the order can trade at the current book/quote: market orders always
-   *  can once a price exists, limits only when the market has crossed them. */
-  private marketable(order: WorkingOrder): boolean {
-    if (order.limitPrice === null) return this.state.books[order.instrumentKey] !== undefined || this.state.marks[order.instrumentKey] !== undefined;
-    return this.crossesMarket(order);
+  private matchLiveOrders(at: number, updatedInstrument?: string): void {
+    for (const order of this.state.orders) {
+      const working = order.status === "pending" || order.status === "partially-filled";
+      if (!working || at < order.liveAt) continue;
+      if (!order.activated) {
+        order.activated = true;
+        if (order.limitPrice !== null) {
+          const book = this.state.books[order.instrumentKey];
+          if (book && this.state.spec.execution.queueModel === "queue-position") {
+            const levels = order.side === "buy" ? book.bids : book.asks;
+            const level = levels.find((entry) => entry.price.eq(order.limitPrice!));
+            order.queueAhead = level?.quantity ?? ZERO;
+          }
+          if (order.postOnly && this.crossesMarket(order)) {
+            order.status = "rejected";
+            order.reasons.push("POST_ONLY_WOULD_CROSS");
+            this.releaseReserve(order);
+            continue;
+          }
+        }
+      } else if (order.instrumentKey !== updatedInstrument) continue;
+      if (!order.postOnly) this.aggress(order, at);
+    }
   }
 
   private crossesMarket(order: WorkingOrder): boolean {
     const book = this.state.books[order.instrumentKey];
-    if (book && order.limitPrice !== null) {
-      if (order.side === "buy") return book.asks.some((level) => level.price.lte(order.limitPrice!));
-      return book.bids.some((level) => level.price.gte(order.limitPrice!));
+    if (book) {
+      const levels = order.side === "buy" ? book.asks : book.bids;
+      return levels.some((level) => level.quantity.gt(0) && this.withinLimit(order, level.price));
     }
-    const mark = this.state.marks[order.instrumentKey];
-    if (!mark || order.limitPrice === null) return false;
-    return order.side === "buy" ? mark.lte(order.limitPrice) : mark.gte(order.limitPrice);
+    const price = this.quotePrice(order);
+    return price !== null && this.withinLimit(order, price);
   }
 
-  /** Spot purchases are paid from their own account's cash. A shortfall blocks the
-   *  fill instead of borrowing from elsewhere or letting the balance go negative. */
-  private affordableSpotBuy(account: EngineAccountState, order: WorkingOrder, price: Decimal): Decimal {
-    const instrument = this.instrument(order.instrumentKey);
-    if (order.side !== "buy" || instrument.marketType !== "spot") return order.quantity;
-    const multiplier = arbDecimal(instrument.contractMultiplier, "multiplier");
-    const unitCost = price.times(multiplier).times(new D(1).plus(arbDecimal(this.state.spec.execution.takerFeeRate, "taker fee")));
-    if (unitCost.lte(0)) return ZERO;
-    return Decimal.max(ZERO, account.cash.div(unitCost)).toDecimalPlaces(12, Decimal.ROUND_DOWN);
+  private quotePrice(order: WorkingOrder): Decimal | null {
+    const quote = this.state.quotes[order.instrumentKey];
+    return (order.side === "buy" ? quote?.ask : quote?.bid) ?? null;
   }
 
-  /** Marketable limit orders take resting liquidity at prices that satisfy the limit. */
+  private withinLimit(order: WorkingOrder, price: Decimal): boolean {
+    return order.limitPrice === null || (order.side === "buy" ? price.lte(order.limitPrice) : price.gte(order.limitPrice));
+  }
+
+  /** Marketable orders share the displayed quantity at each book price. */
   private aggress(order: WorkingOrder, at: number): void {
     const book = this.state.books[order.instrumentKey];
     if (!book) {
-      const mark = this.state.marks[order.instrumentKey];
-      if (!mark || order.limitPrice !== null) return;
-      // With no book, only a market order can transact: the last observed quote is
-      // the price, and the report labels the run as quote-quality research.
-      this.state.breaches.add(`QUOTE_ONLY_FILL:${order.instrumentKey}`);
-      this.execute(order, mark, order.quantity.minus(order.filled), at, "taker", "quote");
+      const price = this.quotePrice(order);
+      // Quote-only research models market orders without a recorded size.
+      if (price !== null && order.limitPrice === null) {
+        const filled = this.execute(order, price, order.quantity.minus(order.filled), at, "taker", "quote");
+        if (filled.gt(0)) this.state.breaches.add(`QUOTE_ONLY_FILL:${order.instrumentKey}`);
+      }
       return;
     }
     const levels = order.side === "buy" ? book.asks : book.bids;
-    const account = this.account(order.account)!;
-    let remaining = order.quantity.minus(order.filled);
     for (const level of levels) {
-      if (remaining.lte(0)) break;
-      if (order.limitPrice !== null && (order.side === "buy" ? level.price.gt(order.limitPrice) : level.price.lt(order.limitPrice))) break;
-      const affordable = this.affordableSpotBuy(account, order, level.price);
-      const allocation = allocateFill(remaining, Decimal.min(level.quantity, affordable));
-      if (allocation.filled.lte(0)) {
-        // Buying an unaffordable price stops the remaining quantity here; it is not
-        // funded from another account, and the shortfall is recorded.
-        this.state.breaches.add(`INSUFFICIENT_ACCOUNT_CASH:${order.clientOrderId}`);
-        order.reasons.push("INSUFFICIENT_ACCOUNT_CASH");
-        this.releaseReserve(order);
-        if (order.filled.isZero()) order.status = "rejected";
-        break;
-      }
-      this.execute(order, level.price, allocation.filled, at, "taker", "book");
-      remaining = order.quantity.minus(order.filled);
-    }
-  }
-
-  private matchAggressive(instrumentKey: string, at: number): void {
-    for (const order of this.state.orders) {
-      if (order.instrumentKey !== instrumentKey) continue;
-      if (order.status !== "pending" && order.status !== "partially-filled") continue;
-      if (order.liveAt > at || order.postOnly) continue;
-      if (!this.marketable(order)) continue;
-      this.aggress(order, at);
-    }
-  }
-
-  private matchQuote(event: MarketEvent): void {
-    if (event.payload.kind !== "quote") return;
-    const executable = event.payload.ask ?? event.payload.bid;
-    if (executable === null) return;
-    const price = arbDecimal(executable, "quote price");
-    for (const order of this.state.orders) {
-      if (order.instrumentKey !== event.instrumentKey) continue;
-      const live = order.status === "pending" || order.status === "partially-filled";
-      if (!live || order.liveAt > event.observedAt || order.postOnly) continue;
-      if (order.limitPrice === null) { this.aggress(order, event.observedAt); continue; }
-      const crosses = order.side === "buy" ? price.lte(order.limitPrice) : price.gte(order.limitPrice);
-      if (crosses) this.aggress(order, event.observedAt);
+      if (!this.withinLimit(order, level.price)) break;
+      if (level.quantity.lte(0)) continue;
+      const filled = this.execute(order, level.price, level.quantity, at, "taker", "book");
+      level.quantity = level.quantity.minus(filled);
+      if (order.status === "filled" || order.status === "rejected") break;
     }
   }
 
   private matchTrade(event: MarketEvent): void {
     if (event.payload.kind !== "trade") return;
+    const tradeKey = JSON.stringify([event.instrumentKey, event.payload.tradeId]);
+    if (this.state.tradesSeen.has(tradeKey)) return;
+    this.state.tradesSeen.add(tradeKey);
     const price = arbDecimal(event.payload.price, "trade price");
-    const volume = arbDecimal(event.payload.quantity, "trade quantity");
+    let remaining = arbDecimal(event.payload.quantity, "trade quantity");
     const model = this.state.spec.execution;
+    const depthShare = model.queueModel === "depth-share" ? remaining.times(arbDecimal(model.depthShare ?? "0", "depth share")) : null;
     for (const order of this.state.orders) {
+      if (remaining.lte(0)) break;
       if (order.instrumentKey !== event.instrumentKey) continue;
       if (order.status !== "pending" && order.status !== "partially-filled") continue;
-      if (order.liveAt > event.observedAt || order.limitPrice === null) continue;
-      if (order.side === "buy" ? price.gt(order.limitPrice) : price.lt(order.limitPrice)) continue;
-      let available = volume;
+      if (!order.activated || order.limitPrice === null || !this.withinLimit(order, price)) continue;
+      if (event.payload.aggressor === order.side) continue;
       if (model.queueModel === "trade-through") {
-        // Only prints strictly better than the resting price consume it immediately;
-        // a print at the order's price may have traded against someone ahead in queue.
-        if (order.side === "buy" ? !price.lt(order.limitPrice) : !price.gt(order.limitPrice)) continue;
+        // A print at the order's limit may have traded against someone ahead in queue.
+        if (price.eq(order.limitPrice)) continue;
       } else if (order.queueAhead.gt(0)) {
-        const consumed = Decimal.min(order.queueAhead, available);
-        order.queueAhead = order.queueAhead.minus(consumed);
-        available = available.minus(consumed);
-        if (available.lte(0)) continue;
+        const consumed = D.min(order.queueAhead, remaining);
+        remaining = remaining.minus(consumed);
+        // Orders at the same resting price advance past the same external liquidity.
+        for (const resting of this.state.orders) {
+          if (resting.instrumentKey === order.instrumentKey && resting.side === order.side && resting.limitPrice?.eq(order.limitPrice)) {
+            resting.queueAhead = D.max(ZERO, resting.queueAhead.minus(consumed));
+          }
+        }
       }
-      if (model.queueModel === "depth-share") {
-        available = available.times(arbDecimal(model.depthShare ?? "0", "depth share"));
-      }
-      const allocation = allocateFill(order.quantity.minus(order.filled), available);
-      if (allocation.filled.lte(0)) continue;
-      this.execute(order, price, allocation.filled, event.observedAt, "maker", "trade");
+      const available = depthShare === null ? remaining : D.min(depthShare, remaining);
+      remaining = remaining.minus(this.execute(order, price, available, event.observedAt, "maker", "trade"));
     }
   }
 
-  private execute(order: WorkingOrder, price: Decimal, quantity: Decimal, at: number, liquidity: "maker" | "taker", reason: "book" | "trade" | "quote" | "remediation"): void {
-    if (quantity.lte(0)) return;
+  private execute(order: WorkingOrder, price: Decimal, available: Decimal, at: number, liquidity: "maker" | "taker", reason: "book" | "trade" | "quote"): Decimal {
+    let quantity = D.min(order.quantity.minus(order.filled), available);
+    if (quantity.lte(0)) return ZERO;
     const account = this.account(order.account)!;
     const instrument = this.instrument(order.instrumentKey);
+    const step = arbDecimal(instrument.quantityStep, "quantity step");
+    const fillStep = step.isZero() ? SMALLEST_FILL_STEP : step;
+    quantity = quantity.minus(quantity.mod(fillStep));
+    if (quantity.lte(0)) return ZERO;
     const multiplier = arbDecimal(instrument.contractMultiplier, "multiplier");
-    const costs = executionCosts(price, quantity.times(multiplier), this.state.spec.execution, liquidity);
+    const unitCosts = executionCosts(price, multiplier, this.state.spec.execution, liquidity);
+    const spot = instrument.marketType === "spot";
+    if (spot && order.side === "buy") {
+      const costPerUnit = unitCosts.notional.plus(unitCosts.fee);
+      if (account.cash.lt(costPerUnit.times(quantity))) {
+        const affordableLots = account.cash.divToInt(costPerUnit.times(fillStep));
+        quantity = D.max(ZERO, affordableLots).times(fillStep);
+        if (quantity.isZero()) {
+          this.state.breaches.add(`INSUFFICIENT_ACCOUNT_CASH:${order.clientOrderId}`);
+          if (!order.reasons.includes("INSUFFICIENT_ACCOUNT_CASH")) order.reasons.push("INSUFFICIENT_ACCOUNT_CASH");
+          this.releaseReserve(order);
+          if (order.filled.isZero()) order.status = "rejected";
+          return ZERO;
+        }
+      }
+    }
+    const fee = unitCosts.fee.times(quantity);
+    const baseQuantity = quantity.times(multiplier);
     const released = order.quantity.isZero() ? ZERO : this.reservedFor(order).times(quantity.div(order.quantity));
     account.reserved = Decimal.max(ZERO, account.reserved.minus(released));
     const signed = order.side === "buy" ? quantity : quantity.negated();
@@ -474,34 +490,27 @@ export class ArbitrageEngine {
     };
     const before = position.quantity;
     const after = before.plus(signed);
-    const spot = position.marketType === "spot";
-    if (spot) {
-      account.cash = account.cash.minus(signed.times(multiplier).times(price));
-    }
+    if (spot) account.cash = account.cash.minus(signed.times(unitCosts.notional));
     // Realized PnL only for the portion that closes existing exposure; a flip realizes
     // the whole prior position and re-bases the remainder at this fill's price.
-    const closingQuantity = before.isZero() ? ZERO : Decimal.min(before.abs(), quantity);
+    const closingQuantity = before.isZero() || before.gt(0) === signed.gt(0) ? ZERO : D.min(before.abs(), quantity);
     if (closingQuantity.gt(0)) {
-      const direction = before.gt(0) ? 1 : -1;
-      const realized = price.minus(position.averageEntry).times(closingQuantity).times(multiplier).times(direction);
+      const closedBase = closingQuantity.times(multiplier).times(before.gt(0) ? 1 : -1);
+      const realized = price.minus(position.averageEntry).times(closedBase);
       account.realized = account.realized.plus(realized);
       if (!spot) account.cash = account.cash.plus(realized);
     }
     if (after.isZero()) {
       position.averageEntry = ZERO;
-    } else if (before.gt(0) === after.gt(0)) {
-      const added = after.abs().minus(before.abs());
-      // Adding to a position moves the average; a partial close leaves it untouched.
-      if (added.gt(0)) {
-        position.averageEntry = position.averageEntry.times(before.abs()).plus(price.times(added)).div(after.abs());
-      }
-    } else {
+    } else if (before.isZero() || before.gt(0) !== after.gt(0)) {
       position.averageEntry = price;
+    } else if (closingQuantity.isZero()) {
+      position.averageEntry = position.averageEntry.times(before.abs()).plus(price.times(quantity)).div(after.abs());
     }
     position.quantity = after;
-    account.cash = account.cash.minus(costs.fee);
-    account.fees = account.fees.plus(costs.fee);
-    order.fees = order.fees.plus(costs.fee);
+    account.cash = account.cash.minus(fee);
+    account.fees = account.fees.plus(fee);
+    order.fees = order.fees.plus(fee);
     order.filled = order.filled.plus(quantity);
     order.status = order.filled.eq(order.quantity) ? "filled" : "partially-filled";
     if (order.filled.eq(order.quantity)) this.releaseReserve(order);
@@ -512,12 +521,13 @@ export class ArbitrageEngine {
     if (order.cancelRequestedAt !== null && (order.cancelAt === null || at < order.cancelAt)) order.lateReports += 1;
     this.state.fills.push({
       clientOrderId: order.clientOrderId, instrumentKey: order.instrumentKey, account: order.account,
-      side: order.side, price: arbString(price), quantity: arbString(quantity), fee: arbString(costs.fee),
+      side: order.side, price: arbString(price), quantity: arbString(quantity), fee: arbString(fee),
       liquidity, at, reason,
     });
     for (const horizonMs of MARKOUT_HORIZONS_MS) {
-      this.state.pendingMarkouts.push({ instrumentKey: order.instrumentKey, at, side: order.side, price, quantity, horizonMs });
+      this.state.pendingMarkouts.push({ instrumentKey: order.instrumentKey, at, side: order.side, price, baseQuantity, horizonMs });
     }
+    return quantity;
   }
 
   private reservedFor(order: WorkingOrder): Decimal {
@@ -563,7 +573,7 @@ export class ArbitrageEngine {
         quantity, filled: ZERO, postOnly: false, liveAt: at + this.state.spec.execution.orderDelayMs,
         cancelRequestedAt: null, cancelAt: null, status: "pending",
         reasons: [policy.failurePolicy === "unwind-unhedged" ? "UNWIND" : "REMEDIATION"],
-        fees: ZERO, lateReports: 0, queueAhead: ZERO, aggressed: false, remediation: true,
+        fees: ZERO, lateReports: 0, queueAhead: ZERO, activated: false, remediation: true,
       });
     }
   }
@@ -608,7 +618,7 @@ export class ArbitrageEngine {
       const position = account.positions.get(event.instrumentKey);
       // Funding exists only for perpetual/future exposure; spot inventory pays none.
       if (!position || position.quantity.isZero() || position.marketType === "spot" || position.marketType === "option") continue;
-      const mark = this.state.marks[event.instrumentKey] ?? position.averageEntry;
+      const mark = this.valuationMark(event.instrumentKey) ?? position.averageEntry;
       // Recorded settlement only. A positive rate charges longs and credits shorts,
       // so the cash change is the negative of signed notional times the rate.
       const signed = position.quantity.times(position.multiplier).times(mark).times(rate).negated();
@@ -637,34 +647,41 @@ export class ArbitrageEngine {
 
   private applySettlement(event: MarketEvent): void {
     if (event.payload.kind !== "official-settlement") return;
-    const key = `${event.instrumentKey}:${event.observedAt}`;
+    const key = JSON.stringify([event.instrumentKey, event.observedAt, event.payload.currency]);
     if (this.state.settlementApplied.has(key)) return;
     this.state.settlementApplied.add(key);
     const price = arbDecimal(event.payload.price, "settlement price");
     for (const account of this.state.accounts) {
       const position = account.positions.get(event.instrumentKey);
-      if (!position || position.quantity.isZero()) continue;
-      const cash = price.times(position.quantity).times(position.multiplier);
+      if (!position || position.quantity.isZero() || position.settlement !== event.payload.currency) continue;
+      const baseQuantity = position.quantity.times(position.multiplier);
+      const realized = price.minus(position.averageEntry).times(baseQuantity);
+      const cash = position.marketType === "spot" ? price.times(baseQuantity) : realized;
       account.cash = account.cash.plus(cash);
-      account.realized = account.realized.plus(cash);
+      account.realized = account.realized.plus(realized);
       account.positions.delete(event.instrumentKey);
     }
   }
 
-  private matureMarkouts(at: number): void {
-    for (const pending of [...this.state.pendingMarkouts]) {
-      if (at < pending.at + pending.horizonMs) continue;
-      const mark = this.state.marks[pending.instrumentKey];
-      const index = this.state.pendingMarkouts.indexOf(pending);
-      if (index >= 0) this.state.pendingMarkouts.splice(index, 1);
+  private matureMarkouts(at: number, includeBoundary = true): void {
+    const { pendingMarkouts } = this.state;
+    let retained = 0;
+    for (const pending of pendingMarkouts) {
+      const maturesAt = pending.at + pending.horizonMs;
+      if (at < maturesAt || at === maturesAt && !includeBoundary) {
+        pendingMarkouts[retained++] = pending;
+        continue;
+      }
+      const mark = this.valuationMark(pending.instrumentKey);
       if (!mark) continue;
       const direction = pending.side === "buy" ? 1 : -1;
       // Diagnostic only. It is reported separately and never added to net PnL.
       this.state.markoutSamples.push({
         instrumentKey: pending.instrumentKey, at: pending.at, horizonMs: pending.horizonMs,
-        markout: arbString(mark.minus(pending.price).times(direction).times(pending.quantity)), matured: true,
+        markout: arbString(mark.minus(pending.price).times(direction).times(pending.baseQuantity)), matured: true,
       });
     }
+    pendingMarkouts.length = retained;
   }
 
   /** Finish the run under the declared terminal policy, then report. */
@@ -694,6 +711,7 @@ export class ArbitrageEngine {
         account.cash = account.cash.minus(costs.fee);
         account.fees = account.fees.plus(costs.fee);
         // The modelled terminal close is an explicit taker fill at the last mark.
+        this.state.breaches.add(`MODELLED_TERMINAL_CLOSE:${position.instrumentKey}`);
         this.state.fills.push({
           clientOrderId: `terminal:${position.instrumentKey}:${account.account}`, instrumentKey: position.instrumentKey,
           account: account.account, side, price: arbString(mark), quantity: arbString(quantity),
@@ -730,6 +748,7 @@ export class ArbitrageEngine {
       };
     });
     const exposure = new Map<string, Decimal>();
+    const missingSettlements = new Set<string>();
     // Equity change and price PnL are different sums. Spot inventory contributes its
     // marked value (its cost already left cash); a derivative contributes only its
     // unrealized PnL, because no cash bought the notional.
@@ -743,9 +762,10 @@ export class ArbitrageEngine {
       borrowFees = borrowFees.plus(account.borrowFees);
       realized = realized.plus(account.realized);
       for (const position of account.positions.values()) {
+        if (spec.terminalPolicy === "official-settlement") missingSettlements.add(position.instrumentKey);
         const current = exposure.get(position.underlying) ?? ZERO;
         exposure.set(position.underlying, current.plus(position.quantity.times(position.multiplier)));
-        const mark = this.state.marks[position.instrumentKey];
+        const mark = this.valuationMark(position.instrumentKey);
         if (!mark) continue;
         const marked = mark.minus(position.averageEntry).times(position.quantity).times(position.multiplier);
         pricePnl = pricePnl.plus(marked);
@@ -771,10 +791,10 @@ export class ArbitrageEngine {
     });
     const positionValueDelta = spotValue.plus(derivativeUnrealized);
     const totalPricePnl = realized.plus(pricePnl);
-    // An open position without an observed mark cannot be valued. Treating it as zero
+    // An open position without an observed mark or index cannot be valued. Treating it as zero
     // would manufacture a PnL, so the report stays unreconciled and names the gap.
     const unmarked = [...this.state.accounts.flatMap((account) => [...account.positions.values()])]
-      .filter((position) => !position.quantity.isZero() && this.state.marks[position.instrumentKey] === undefined)
+      .filter((position) => !position.quantity.isZero() && this.valuationMark(position.instrumentKey) === undefined)
       .map((position) => position.instrumentKey);
     // A single settlement currency is known even when a position cannot be marked; the
     // two gaps are reported separately so a reader can tell them apart.
@@ -786,7 +806,7 @@ export class ArbitrageEngine {
           funding: arbString(funding), borrowFees: arbString(borrowFees), cashDelta: arbString(cashDelta),
           positionValueDelta: arbString(positionValueDelta), reconciled: false, comparable: false,
           note: unmarked.length > 0
-            ? `Open position without an observed mark: ${unmarked.join(", ")}. Net PnL is not computed rather than assuming zero.`
+            ? `Open position without an observed mark or index: ${unmarked.join(", ")}. Net PnL is not computed rather than assuming zero.`
             : "Multiple settlement currencies without an FX input: native-currency reports only, and no unified PnL.",
         };
     const falsification = spec.falsification.map((condition) => {
@@ -807,20 +827,28 @@ export class ArbitrageEngine {
       return { code: condition.code, triggered, observed, state: "observed" as const, detail: triggered ? "Falsification condition met; the hypothesis is not supported." : "Condition not met." };
     });
     const provenance = [...this.state.provenance].sort();
+    const awaitingSettlement = missingSettlements.size > 0;
+    const breaches = [...this.state.breaches];
+    const unavailable = this.unavailableInputs();
+    for (const instrumentKey of missingSettlements) {
+      breaches.push(`MISSING_OFFICIAL_SETTLEMENT:${instrumentKey}`);
+      unavailable.push(`official settlement for ${instrumentKey}`);
+    }
+    const evidenceState = this.evidenceState();
     const report: RunReport = {
       runId: spec.specId,
       specId: spec.specId,
       outcomeId: "",
-      status: "completed",
+      status: awaitingSettlement ? "awaiting-settlement" : "completed",
       legs,
       accounts,
       residualExposure: residual,
       fundingEvents: this.state.fundingApplied.size,
       pnl,
       markout: [...this.state.markoutSamples],
-      risk: { maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure), nakedTimeMs: this.state.maxNakedTimeMs, breaches: [...this.state.breaches].sort() },
+      risk: { maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure), nakedTimeMs: this.state.maxNakedTimeMs, breaches: breaches.sort() },
       costs: { fees: arbString(fees), slippage: arbString(slippage), funding: arbString(funding), borrow: arbString(borrowFees) },
-      evidence: { provenance, state: this.evidenceState(), unavailable: this.unavailableInputs() },
+      evidence: { provenance, state: awaitingSettlement && evidenceState !== "invalid" ? "missing" : evidenceState, unavailable },
       falsification,
       createdAt: new Date(at).toISOString(),
     };
@@ -833,9 +861,10 @@ export class ArbitrageEngine {
   private reconcile(currency: string, cashDelta: Decimal, positionValueDelta: Decimal, pricePnl: Decimal, fees: Decimal, funding: Decimal, borrowFees: Decimal): PnlReconciliation {
     const net = cashDelta.plus(positionValueDelta);
     const expected = pricePnl.minus(fees).plus(funding).minus(borrowFees);
-    const reconciled = net.eq(expected);
+    const netPnl = arbString(net);
+    const reconciled = netPnl === arbString(expected);
     return {
-      currency, netPnl: arbString(net), pricePnl: arbString(pricePnl), fees: arbString(fees),
+      currency, netPnl, pricePnl: arbString(pricePnl), fees: arbString(fees),
       funding: arbString(funding), borrowFees: arbString(borrowFees), cashDelta: arbString(cashDelta),
       positionValueDelta: arbString(positionValueDelta), reconciled, comparable: true,
       note: reconciled ? null : "Cash and position deltas disagree with price PnL minus costs; investigate before trusting the result.",
@@ -894,7 +923,11 @@ export class ArbitrageEngine {
         maxNakedTimeMs: this.state.maxNakedTimeMs,
         breaches: [...this.state.breaches].sort(),
       }),
-      ledger: canonicalJson({ accounts, marks: Object.fromEntries(Object.entries(this.state.marks).map(([key, value]) => [key, arbString(value)])) }),
+      ledger: canonicalJson({
+        accounts,
+        marks: Object.fromEntries(Object.entries(this.state.marks).map(([key, value]) => [key, arbString(value)])),
+        indices: Object.fromEntries(Object.entries(this.state.indices).map(([key, value]) => [key, arbString(value)])),
+      }),
       pendingOrders: canonicalJson(this.state.orders.filter((order) => order.status === "pending" || order.status === "partially-filled").map((order) => order.clientOrderId).sort()),
       updatedAt: new Date(this.state.lastObservedAt).toISOString(),
     };

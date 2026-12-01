@@ -14,3 +14,4 @@ export * from "./account-overview.js";
 export * from "./research.js";
 export * from "./events.js";
 export * from "./arbitrage.js";
+export { ArbitrageReplayBlockedError } from "./arbitrage-write.js";

@@ -1,10 +1,9 @@
 import * as z from "zod/v4";
 import type { McpServer } from "@modelcontextprotocol/server";
 import {
-  freezeExperiment, getRunCheckpoint, listEventDatasets, listExperimentSpecs, listRuns,
-  loadFrozenSpec, recordedOpportunities, runFrozenExperiment,
+  freezeExperiment, getRunCheckpoint, getRunReport, listEventDatasets, listExperimentSpecs,
+  listRuns, recordedOpportunities, runFrozenExperiment,
 } from "@newbeing/application";
-import { getRunReport } from "@newbeing/storage";
 import { logEvent } from "@newbeing/core";
 
 const decimal = z.string().regex(/^-?\d+(?:\.\d+)?$/).max(80);
@@ -182,12 +181,11 @@ export function registerArbitrageTools(server: McpServer): void {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   }, async ({ spec_id, resume, stop_after_events }) => {
     try {
-      const spec = loadFrozenSpec(spec_id);
       const report = runFrozenExperiment(spec_id, {
         resume,
         ...(stop_after_events === undefined ? {} : { stopAfterEvents: stop_after_events }),
       });
-      return result({ specId: spec.specId, report });
+      return result({ specId: report.specId, report });
     } catch (error) { return failure(error); }
   });
 

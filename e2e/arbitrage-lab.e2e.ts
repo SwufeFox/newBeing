@@ -33,10 +33,12 @@ async function seed(request: import("@playwright/test").APIRequestContext): Prom
     headers: json,
     data: {
       events: [
-        event("e1", spot.key, "binance", T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
+        event("e1", spot.key, "binance", T0, { kind: "book-snapshot", bids: [{ price: "99.9", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
         event("e2", perp.key, "okx", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "50" }], asks: [{ price: "102", quantity: "50" }] }),
         event("e3", spot.key, "binance", T0 + 60_000, { kind: "mark", price: "101" }),
         event("e4", perp.key, "okx", T0 + 60_000, { kind: "mark", price: "101" }),
+        event("e5", spot.key, "binance", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101", quantity: "5" }], asks: [{ price: "101.1", quantity: "5" }] }),
+        event("e6", perp.key, "okx", T0 + 60_000, { kind: "book-snapshot", bids: [{ price: "101.1", quantity: "50" }], asks: [{ price: "101.2", quantity: "50" }] }),
       ],
     },
   });
@@ -45,7 +47,7 @@ async function seed(request: import("@playwright/test").APIRequestContext): Prom
   const frozen = await request.post("/api/arbitrage/experiments", {
     headers: json,
     data: {
-      hypothesis: "E2E: recorded spot premium over the perpetual exceeds the round-trip cost.",
+      hypothesis: "E2E: recorded perpetual premium over spot exceeds the round-trip cost.",
       datasetId,
       instrumentKeys: [spot.key, perp.key],
       legs: [
@@ -73,27 +75,81 @@ async function seed(request: import("@playwright/test").APIRequestContext): Prom
 }
 
 test.describe("Arbitrage Lab", () => {
-  test("shows recorded evidence, runs a frozen experiment and reports reconciliation", async ({ page, request }) => {
-    await seed(request);
-    await page.goto("/arbitrage");
-    // The first request compiles the new route; the heading is the readiness signal.
+  test("opens run evidence on demand and preserves it after an action failure", async ({ page, request }) => {
+    const specId = await seed(request);
+    let reportReads = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname === "/api/arbitrage/runs" && url.searchParams.has("runId")) reportReads++;
+    });
+    await page.goto("/arbitrage", { waitUntil: "domcontentloaded" });
     await expect(page.getByRole("heading", { name: "Arbitrage Lab" })).toBeVisible({ timeout: 60_000 });
-    await expect(page.getByRole("tab", { name: "Opportunities" })).toHaveAttribute("aria-selected", "true");
-    await expect(page.getByText("Recorded cross-venue spread")).toBeVisible();
+
+    const opportunities = page.getByRole("tab", { name: "Opportunities" });
+    const experiments = page.getByRole("tab", { name: "Experiments" });
+    const evidence = page.getByRole("tab", { name: "Evidence" });
+    const opportunitiesPanel = page.getByRole("tabpanel", { name: "Opportunities" });
+    const experimentsPanel = page.getByRole("tabpanel", { name: "Experiments" });
+    const evidencePanel = page.getByRole("tabpanel", { name: "Evidence" });
     await expect(page.getByRole("tablist")).toHaveAttribute("aria-label", "Arbitrage Lab");
+    await expect(opportunities).toHaveAttribute("aria-selected", "true");
+    await expect(opportunitiesPanel.getByRole("heading", { name: "Recorded cross-venue spread" })).toBeVisible();
+    await expect(opportunitiesPanel.getByText("Fees not applied").first()).toBeVisible();
 
-    await page.getByRole("tab", { name: "Experiments" }).click();
-    await expect(page.getByText("recorded spot premium", { exact: false })).toBeVisible();
+    await opportunities.focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(experiments).toBeFocused();
+    await expect(experiments).toHaveCSS("outline-style", "solid");
+    await expect(experiments).toHaveAttribute("aria-selected", "true");
+    await expect(opportunities).toHaveAttribute("aria-selected", "false");
+    await expect(experimentsPanel).toHaveAttribute("id", (await experiments.getAttribute("aria-controls"))!);
+    const experiment = experimentsPanel.getByRole("listitem").filter({ hasText: specId.slice(0, 20) });
+    await expect(experiment.getByText("recorded perpetual premium", { exact: false })).toBeVisible();
+    expect(reportReads).toBe(0);
 
-    await page.getByRole("tab", { name: "Evidence" }).click();
-    await expect(page.getByRole("status")).toContainText(/Reconciled/);
-    await expect(page.getByText("EDGE_BELOW_COST")).toBeVisible();
-    await expect(page.getByText(/Not modelled/).first()).toBeVisible();
+    await page.keyboard.press("ArrowRight");
+    await expect(evidence).toHaveAttribute("aria-selected", "true");
+    await expect(evidencePanel.getByRole("status")).toContainText("Reconciled");
+    await expect(evidencePanel.getByText("EDGE_BELOW_COST")).toBeVisible();
+    await expect(evidencePanel.getByText(/Not modelled/).first()).toBeVisible();
+    expect(reportReads).toBe(1);
+
+    await experiments.click();
+    const resume = experiment.getByRole("button", { name: "Resume interrupted run" });
+    await resume.click();
+    const runError = page.getByRole("alert").filter({ hasText: "No resumable checkpoint exists for this experiment." });
+    await expect(runError).toBeVisible();
+    await expect(resume).toBeFocused();
+    await evidence.click();
+    await expect(evidencePanel.getByText("EDGE_BELOW_COST")).toBeVisible();
+    expect(reportReads).toBe(1);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await expect(page.getByRole("tab", { name: "Evidence" })).toBeVisible();
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-    expect(overflow).toBeLessThanOrEqual(2);
+    await opportunities.click();
+    await expect(opportunitiesPanel.getByText("Fees not applied").first()).toBeVisible();
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(2);
+
+    const spreadsUnavailable = "Recorded opportunities are temporarily unavailable.";
+    await page.route((url) => url.pathname === "/api/arbitrage/opportunities", (route) => route.fulfill({
+      status: 503, json: { error: spreadsUnavailable },
+    }), { times: 1 });
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(opportunitiesPanel.getByRole("alert")).toHaveText(spreadsUnavailable);
+    await expect(opportunitiesPanel.getByText("No recorded book for this pair.")).toHaveCount(0);
+    await expect(runError).toBeVisible();
+
+    await experiments.click();
+    const runResponse = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/arbitrage/runs" && response.request().method() === "POST",
+    );
+    await experiment.getByRole("button", { name: "Run frozen experiment" }).click();
+    expect((await runResponse).status()).toBe(201);
+    await expect(evidence).toBeFocused();
+    await expect(evidence).toHaveAttribute("aria-selected", "true");
+    await expect(evidencePanel.getByRole("status")).toContainText("Reconciled");
+    await expect(runError).toHaveCount(0);
+    expect(reportReads).toBe(1);
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(2);
   });
 
   test("keeps the lab out of the shell views and available from navigation", async ({ page }) => {
