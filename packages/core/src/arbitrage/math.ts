@@ -1,5 +1,5 @@
 import { Decimal } from "decimal.js";
-import type { CapitalAllocation, ExecutionModel, ExperimentSpec } from "./types.js";
+import type { CapitalAllocation, ExecutionModel, ExperimentSpec, RunReport } from "./types.js";
 import { canonicalJson } from "../canonical.js";
 
 /** Arbitrage money/quantity arithmetic. Same precision class as the Paper ledger,
@@ -31,6 +31,17 @@ export function arbString(value: Decimal): string {
   const fixed = value.toFixed(ARB_PRECISION.moneyDecimals);
   const trimmed = fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
   return trimmed === "-0" ? "0" : trimmed;
+}
+
+/** Paired PnL is available only after both runs reconcile in the same currency. */
+export function arbitrageNetPnlDelta(baseline: RunReport, scenario: RunReport): string | null {
+  const before = baseline.pnl;
+  const after = scenario.pnl;
+  if (baseline.status !== "completed" || scenario.status !== "completed" ||
+    !before.reconciled || !after.reconciled || !before.comparable || !after.comparable ||
+    baseline.evidence.state === "invalid" || scenario.evidence.state === "invalid" ||
+    before.currency === null || before.currency !== after.currency || before.netPnl === null || after.netPnl === null) return null;
+  return arbString(new ArbDecimal(after.netPnl).minus(before.netPnl));
 }
 
 export function arbMul(left: Decimal, right: Decimal): Decimal { return left.times(right); }

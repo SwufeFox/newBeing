@@ -126,6 +126,7 @@ export class ArbitrageEngine {
   private readonly fillSteps = new Map<string, Decimal>();
   private readonly multipliers = new Map<string, Decimal>();
   private readonly executionRates: ParsedExecutionRates;
+  private readonly bookLiquidityFraction: Decimal | undefined;
   private exposureLimit: Decimal | undefined;
   private exposure: Decimal | undefined;
 
@@ -133,6 +134,12 @@ export class ArbitrageEngine {
     this.instruments = input.instruments;
     this.manifest = input.manifest;
     const { spec } = input;
+    const configuredFraction = spec.execution.bookLiquidityFraction;
+    if (configuredFraction !== undefined) {
+      const fraction = arbDecimal(configuredFraction, "book liquidity fraction");
+      if (fraction.lt(0) || fraction.gt(1)) throw new ArbitrageValidationError("Book liquidity fraction must be between 0 and 1.");
+      this.bookLiquidityFraction = fraction;
+    }
     this.state = {
       version: 1,
       spec,
@@ -318,13 +325,10 @@ export class ArbitrageEngine {
     const { instrumentKey, payload } = event;
     switch (payload.kind) {
       case "book-snapshot": {
-        const readLevel = (level: BookLevel): EngineBookLevel => {
-          const quantity = arbDecimal(level.quantity, "book quantity");
-          return { price: arbDecimal(level.price, "book price"), quantity, observedQuantity: quantity };
-        };
+        const previous = this.state.books[instrumentKey];
         this.state.books[instrumentKey] = {
-          bids: payload.bids.map(readLevel).sort((a, b) => b.price.comparedTo(a.price)),
-          asks: payload.asks.map(readLevel).sort((a, b) => a.price.comparedTo(b.price)),
+          bids: this.snapshotLevels(payload.bids, previous?.bids).sort((a, b) => b.price.comparedTo(a.price)),
+          asks: this.snapshotLevels(payload.asks, previous?.asks).sort((a, b) => a.price.comparedTo(b.price)),
         };
         return true;
       }
@@ -343,12 +347,11 @@ export class ArbitrageEngine {
         if (level) {
           if (quantity.isZero()) side.splice(index, 1);
           else {
-            // A delta is an absolute size. Only an increase reveals additional depth.
-            level.quantity = D.max(ZERO, level.quantity.plus(quantity.minus(level.observedQuantity)));
+            level.quantity = this.availableBookQuantity(quantity, level);
             level.observedQuantity = quantity;
           }
         } else if (quantity.gt(0)) {
-          side.push({ price, quantity, observedQuantity: quantity });
+          side.push({ price, quantity: this.availableBookQuantity(quantity), observedQuantity: quantity });
           side.sort((a, b) => isBid ? b.price.comparedTo(a.price) : a.price.comparedTo(b.price));
         }
         return true;
@@ -362,6 +365,37 @@ export class ArbitrageEngine {
       default:
         return false;
     }
+  }
+
+  private snapshotLevels(levels: readonly BookLevel[], previous: EngineBookLevel[] | undefined): EngineBookLevel[] {
+    if (this.bookLiquidityFraction === undefined) {
+      return levels.map((level) => {
+        const quantity = arbDecimal(level.quantity, "book quantity");
+        return { price: arbDecimal(level.price, "book price"), quantity, observedQuantity: quantity };
+      });
+    }
+    const previousByPrice = new Map<string, EngineBookLevel>();
+    for (const level of previous ?? []) previousByPrice.set(level.price.toString(), level);
+    const nextByPrice = new Map<string, EngineBookLevel>();
+    for (const level of levels) {
+      const observedQuantity = arbDecimal(level.quantity, "book quantity");
+      const price = arbDecimal(level.price, "book price");
+      const key = price.toString();
+      const quantity = this.availableBookQuantity(observedQuantity, previousByPrice.get(key));
+      // Each price row is an absolute observation, so repeated prices cannot stack.
+      nextByPrice.set(key, { price, quantity, observedQuantity });
+    }
+    return [...nextByPrice.values()];
+  }
+
+  private availableBookQuantity(observedQuantity: Decimal, previous?: EngineBookLevel): Decimal {
+    const fraction = this.bookLiquidityFraction;
+    if (!previous) return fraction?.times(observedQuantity) ?? observedQuantity;
+    if (fraction !== undefined && observedQuantity.eq(previous.observedQuantity)) return previous.quantity;
+    // Absolute updates only add capacity for newly observed depth. Keep fractional
+    // capacity until matching rounds the fill down to the instrument's lot step.
+    const change = observedQuantity.minus(previous.observedQuantity);
+    return D.max(ZERO, previous.quantity.plus(fraction?.times(change) ?? change));
   }
 
   private marketPrice(instrumentKey: string): Decimal {
@@ -387,7 +421,7 @@ export class ArbitrageEngine {
           if (book && this.state.spec.execution.queueModel === "queue-position") {
             const levels = order.side === "buy" ? book.bids : book.asks;
             const level = levels.find((entry) => entry.price.eq(order.limitPrice!));
-            order.queueAhead = level?.quantity ?? ZERO;
+            order.queueAhead = (this.bookLiquidityFraction === undefined ? level?.quantity : level?.observedQuantity) ?? ZERO;
           }
           if (order.postOnly && this.crossesMarket(order)) {
             order.status = "rejected";
@@ -406,7 +440,8 @@ export class ArbitrageEngine {
     const book = this.state.books[order.instrumentKey];
     if (book) {
       const levels = order.side === "buy" ? book.asks : book.bids;
-      return levels.some((level) => level.quantity.gt(0) && this.withinLimit(order, level.price));
+      return levels.some((level) => (this.bookLiquidityFraction === undefined ? level.quantity : level.observedQuantity).gt(0)
+        && this.withinLimit(order, level.price));
     }
     const price = this.quotePrice(order);
     return price !== null && this.withinLimit(order, price);
@@ -425,6 +460,7 @@ export class ArbitrageEngine {
   private aggress(order: WorkingOrder, at: number): void {
     const book = this.state.books[order.instrumentKey];
     if (!book) {
+      if (this.bookLiquidityFraction !== undefined) return;
       const price = this.quotePrice(order);
       // Quote-only research models market orders without a recorded size.
       if (price !== null && order.limitPrice === null) {

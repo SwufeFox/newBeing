@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import type { MarketEvent } from "@newbeing/core";
+import type { ArbitrageStressComparison, ArbitrageStressResult } from "@newbeing/application";
 
 /**
  * Arbitrage Lab browser contract. Runs against the real app with an isolated data
@@ -191,6 +192,129 @@ test.describe("Arbitrage Lab", () => {
     await opportunities.click();
     await expect(opportunitiesPanel.getByRole("cell", { name: "+7", exact: true })).toBeVisible();
     expect(opportunityReads.slice(2)).toEqual([datasetId]);
+  });
+
+  test("compares recorded-depth stress with the frozen baseline and restores history", async ({ page, request }) => {
+    const specId = await seed(request);
+    const endpoint = "/api/arbitrage/stress";
+    const missingSpec = await request.get(endpoint);
+    expect(missingSpec.status()).toBe(400);
+    expect(missingSpec.headers()["cache-control"]).toBe("no-store");
+    const stressReads: Array<string | null> = [];
+    page.on("request", (entry) => {
+      const url = new URL(entry.url());
+      if (url.pathname === endpoint && entry.method() === "GET") stressReads.push(url.searchParams.get("specId"));
+    });
+
+    await page.goto("/arbitrage", { waitUntil: "domcontentloaded" });
+    const evidence = page.getByRole("tab", { name: "Evidence" });
+    const experiments = page.getByRole("tab", { name: "Experiments" });
+    await experiments.click();
+    // Select the seeded baseline explicitly because other fixture runs share this store.
+    const experiment = page.getByRole("tabpanel", { name: "Experiments" }).getByRole("listitem").filter({ hasText: specId.slice(0, 20) });
+    await experiment.getByRole("button", { name: "Run frozen experiment" }).click();
+    const card = page.locator("details.arbitrage-stress");
+    const summary = card.locator(":scope > summary");
+    const form = card.getByRole("form", { name: "Stress test" });
+    await expect(summary).toHaveText("Stress test");
+    await expect(form).toBeHidden();
+    expect(stressReads).toEqual([]);
+
+    const { promise: holdRead, resolve: releaseRead } = Promise.withResolvers<void>();
+    await page.route((url) => url.pathname === endpoint, async (route) => {
+      await holdRead;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await summary.focus();
+      await page.keyboard.press("Enter");
+      await expect(summary).toBeFocused();
+      await expect(card.getByRole("status")).toHaveText("Loading paired comparisons…");
+    } finally {
+      releaseRead();
+    }
+
+    const run = form.getByRole("button", { name: "Run stress test" });
+    const fraction = form.getByLabel("Recorded book fraction (0–1)");
+    await expect(run).toBeDisabled();
+    await expect(fraction).toHaveAttribute("placeholder", "Recorded snapshots");
+    await expect(form.getByLabel("Taker fee rate")).toHaveAttribute("placeholder", "0.001");
+    await expect(card.getByText("Frozen dataset (Test fixture)", { exact: true })).toBeVisible();
+    expect(stressReads).toEqual([specId]);
+
+    const label = `Zero recorded depth ${randomUUID()}`;
+    await form.getByLabel("Scenario label").fill(label);
+    await fraction.fill("1.1");
+    await run.click();
+    await expect(form.getByRole("alert")).toContainText("[0, 1]");
+    await expect(run).toBeFocused();
+
+    await fraction.fill("0");
+    const submission = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === endpoint && response.request().method() === "POST",
+    );
+    await run.click();
+    const submitted = await submission;
+    expect(submitted.status(), await submitted.text()).toBe(201);
+    expect(submitted.headers()["cache-control"]).toBe("no-store");
+    const { result } = await submitted.json() as { result: ArbitrageStressResult };
+    expect(result.scenario).toEqual({ label, bookLiquidityFraction: "0" });
+    expect(result.outcome.evidence.provenance).toContain("test-fixture");
+    await expect(form.getByRole("status")).toHaveText("Scenario saved.");
+    await expect(form.getByRole("alert")).toHaveCount(0);
+    await expect(run).toBeFocused();
+
+    const response = await request.get(`${endpoint}?specId=${encodeURIComponent(result.outcome.specId)}`);
+    expect(response.status(), await response.text()).toBe(200);
+    expect(response.headers()["cache-control"]).toBe("no-store");
+    const { comparison } = await response.json() as { comparison: ArbitrageStressComparison };
+    expect(comparison.baseline.specId).toBe(specId);
+    expect(comparison.scenarios).toContainEqual(result);
+    const baselinePerp = comparison.baseline.legs.find((leg) => leg.instrumentKey === PERP_KEY)!;
+    expect(Number(baselinePerp.filled)).toBeGreaterThan(0);
+    expect(baselinePerp.requested).toBe("100");
+    expect(result.outcome.legs.find((leg) => leg.instrumentKey === PERP_KEY)).toMatchObject({ requested: "100", filled: "0" });
+
+    const outcome = (name: string) => card.locator("details.arbitrage-stress-outcome").filter({ has: page.getByText(name, { exact: true }) });
+    const baseline = outcome("Baseline");
+    const scenario = outcome(label);
+    await expect(scenario).toHaveCount(1);
+    await expect(baseline.locator("summary")).toContainText("2 of 2 legs fully filled");
+    await expect(scenario.locator("summary")).toContainText("No fills");
+    await baseline.locator("summary").click();
+    await scenario.locator("summary").click();
+    const baselineLeg = baseline.getByRole("listitem").filter({ hasText: PERP_KEY });
+    const scenarioLeg = scenario.getByRole("listitem").filter({ hasText: PERP_KEY });
+    await expect(baselineLeg.locator("dd").first()).toHaveText(baselinePerp.filled);
+    await expect(scenarioLeg.locator("dd").first()).toHaveText("0");
+    await expect(scenarioLeg.getByText("100", { exact: true })).toBeVisible();
+    await expect(scenario.getByText("test-fixture", { exact: false })).toBeVisible();
+
+    await summary.click();
+    await expect(form).toBeHidden();
+    await summary.click();
+    await expect(scenario).toBeVisible();
+    expect(stressReads).toEqual([specId]);
+    await experiments.click();
+    await expect(card).toBeHidden();
+    expect(stressReads).toEqual([specId]);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await experiments.click();
+    const savedExperiment = page.getByRole("tabpanel", { name: "Experiments" }).getByRole("listitem")
+      .filter({ hasText: result.outcome.specId.slice(0, 20) });
+    await savedExperiment.getByRole("button", { name: "View saved evidence" }).click();
+    await expect(evidence).toBeFocused();
+    await expect(summary).toBeVisible();
+    expect(stressReads).toEqual([specId]);
+    await summary.click();
+    await expect(scenario).toBeVisible();
+    expect(stressReads).toEqual([specId, result.outcome.specId]);
+    await scenario.locator("summary").click();
+    await expect(scenarioLeg.getByText("100", { exact: true })).toBeVisible();
+    await expect.poll(() => page.locator("main.arbitrage-lab").evaluate((lab) => lab.scrollWidth - lab.clientWidth)).toBeLessThanOrEqual(2);
+    await expect.poll(() => card.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(2);
   });
 
   test("keeps the lab out of the shell views and available from navigation", async ({ page }) => {

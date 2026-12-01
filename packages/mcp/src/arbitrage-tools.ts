@@ -1,8 +1,8 @@
 import * as z from "zod/v4";
 import type { McpServer } from "@modelcontextprotocol/server";
 import {
-  freezeExperiment, getRunCheckpoint, getRunReport, listEventDatasets, listExperimentSpecs,
-  listRuns, recordedOpportunities, runFrozenExperiment,
+  arbitrageStressScenarioSchema, freezeExperiment, getArbitrageStress, getRunCheckpoint, getRunReport,
+  listEventDatasets, listExperimentSpecs, listRuns, recordedOpportunities, runArbitrageStress, runFrozenExperiment,
 } from "@newbeing/application";
 import { logEvent } from "@newbeing/core";
 
@@ -187,6 +187,46 @@ export function registerArbitrageTools(server: McpServer): void {
       });
       return result({ specId: report.specId, report });
     } catch (error) { return failure(error); }
+  });
+
+  const stressScenario = arbitrageStressScenarioSchema.shape;
+  server.registerTool("run_arbitrage_stress", {
+    title: "Stress a saved arbitrage baseline",
+    description: "Run and save a paired scenario on the baseline's recorded sample, instrument versions and capital. The spec ID may identify the baseline or a saved stress child. Fee overrides are absolute decimal rates (0.001 is 0.1%). Book liquidity is an absolute decimal fraction from 0 to 1, and the size multiplier scales baseline leg sizes. This tool uses recorded events only and has no live execution.",
+    inputSchema: z.strictObject({
+      spec_id: z.string().min(1).max(160),
+      scenario: z.strictObject({
+        label: stressScenario.label,
+        maker_fee_rate: stressScenario.makerFeeRate,
+        taker_fee_rate: stressScenario.takerFeeRate,
+        order_delay_ms: stressScenario.orderDelayMs,
+        book_liquidity_fraction: stressScenario.bookLiquidityFraction,
+        size_multiplier: stressScenario.sizeMultiplier,
+      }),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async ({ spec_id, scenario }) => {
+    try {
+      const stress = runArbitrageStress(spec_id, {
+        label: scenario.label,
+        makerFeeRate: scenario.maker_fee_rate,
+        takerFeeRate: scenario.taker_fee_rate,
+        orderDelayMs: scenario.order_delay_ms,
+        bookLiquidityFraction: scenario.book_liquidity_fraction,
+        sizeMultiplier: scenario.size_multiplier,
+      });
+      return result({ stress });
+    } catch (error) { return failure(error); }
+  });
+
+  server.registerTool("get_arbitrage_stress", {
+    title: "Read saved arbitrage stress comparisons",
+    description: "Read the saved baseline and its paired stress scenarios. A saved stress child spec ID resolves to its baseline. This read-only tool has no live execution.",
+    inputSchema: z.strictObject({ spec_id: z.string().min(1).max(160) }),
+    annotations: { readOnlyHint: true },
+  }, async ({ spec_id }) => {
+    try { return result({ comparison: getArbitrageStress(spec_id) }); }
+    catch (error) { return failure(error); }
   });
 
   server.registerTool("get_arbitrage_run", {

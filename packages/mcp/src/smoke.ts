@@ -1,4 +1,5 @@
 import { Client } from "@modelcontextprotocol/client";
+import type { ArbitrageStressComparison, ArbitrageStressResult } from "@newbeing/application";
 import { DEFAULT_WORKSPACE_STATE, MAX_RESEARCH_BARS, type InstrumentSpecVersion, type ReplaySession } from "@newbeing/core";
 import { beginPaperIntent, identifyDataset, listPaperRecoveries, paperAccountId, advanceReplaySession, closeDatabaseForTests, commandReplay, createConfiguredReplaySession, saveDatasetSnapshot, saveWorkspaceState, saveEventDataset, saveInstrumentSpec } from "@newbeing/storage";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -120,7 +121,7 @@ try {
   const required = ["get_workspace_context", "get_market_data", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "prepare_order"];
   const missing = required.filter((name) => !names.includes(name));
   if (missing.length > 0) throw new Error(`MCP tool registration missing: ${missing.join(", ")}`);
-  const expected = ["get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view", "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio", "list_arbitrage_datasets", "get_arbitrage_opportunities", "list_arbitrage_experiments", "freeze_arbitrage_experiment", "run_arbitrage_experiment", "get_arbitrage_run", "list_arbitrage_runs"];
+  const expected = ["get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view", "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio", "list_arbitrage_datasets", "get_arbitrage_opportunities", "list_arbitrage_experiments", "freeze_arbitrage_experiment", "run_arbitrage_experiment", "get_arbitrage_run", "list_arbitrage_runs", "run_arbitrage_stress", "get_arbitrage_stress"];
   if (names.length !== expected.length || expected.some((name) => !names.includes(name))) throw new Error("MCP execution surface changed; only the approved tools may be registered.");
   const prompts = await client.listPrompts();
   if (["research_question", "explain_result", "replay_review"].some((name) => !prompts.prompts.some((prompt) => prompt.name === name))) throw new Error("MCP prompt registration is incomplete.");
@@ -151,13 +152,57 @@ try {
   });
   const frozenSpec = readPayload(frozen) as { spec: { specId: string } };
   const run = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
-  const runReport = readPayload(run) as { report: { outcomeId: string; pnl: { reconciled: boolean; netPnl: string | null } } };
+  const runReport = readPayload(run) as { report: { runId: string; outcomeId: string; pnl: { reconciled: boolean; netPnl: string | null } } };
   if (!runReport.report.pnl.reconciled) throw new Error("Arbitrage run report is not reconciled.");
   const rerun = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
   const rerunReport = readPayload(rerun) as { report: { outcomeId: string } };
   if (rerunReport.report.outcomeId !== runReport.report.outcomeId) throw new Error("Arbitrage replay produced a different outcome.");
   const listedRuns = await client.callTool({ name: "list_arbitrage_runs", arguments: {} });
   if (!Array.isArray((readPayload(listedRuns) as { runs: unknown[] }).runs)) throw new Error("Arbitrage run listing is not an array.");
+
+  const stressCall = {
+    name: "run_arbitrage_stress",
+    arguments: { spec_id: frozenSpec.spec.specId, scenario: { label: "Higher taker fee", taker_fee_rate: "0.001" } },
+  };
+  const { stress } = readPayload(await client.callTool(stressCall)) as { stress: ArbitrageStressResult };
+  const baselineNetPnl = runReport.report.pnl.netPnl;
+  const stressedNetPnl = stress.outcome.netPnl;
+  if (
+    stress.scenario.takerFeeRate !== "0.001" || !stress.outcome.reconciled
+    || baselineNetPnl === null || stressedNetPnl === null || !(Number(stressedNetPnl) < Number(baselineNetPnl))
+    || stress.netPnlDelta === null || !(Number(stress.netPnlDelta) < 0)
+  ) {
+    throw new Error("The taker fee stress must lower reconciled net PnL on the recorded fixture.");
+  }
+  if (stress.outcome.specId === frozenSpec.spec.specId || stress.outcome.runId === runReport.report.runId || stress.outcome.outcomeId === runReport.report.outcomeId) {
+    throw new Error("The stress scenario must have its own saved spec, run and outcome identity.");
+  }
+  const { experiments } = readPayload(await client.callTool({ name: "list_arbitrage_experiments", arguments: {} })) as {
+    experiments: Array<{ specId: string; parentSpecId: string | null; datasetId: string }>;
+  };
+  const childSpec = experiments.find((experiment) => experiment.specId === stress.outcome.specId);
+  if (childSpec?.parentSpecId !== frozenSpec.spec.specId || childSpec.datasetId !== arbitrationSpec.datasetId) {
+    throw new Error("The frozen stress child did not retain its baseline and recorded dataset.");
+  }
+
+  const stressReadCall = { name: "get_arbitrage_stress", arguments: { spec_id: stress.outcome.specId } };
+  const { comparison } = readPayload(await client.callTool(stressReadCall)) as { comparison: ArbitrageStressComparison };
+  const savedScenario = comparison.scenarios.find(({ outcome }) => outcome.specId === stress.outcome.specId);
+  if (
+    comparison.datasetId !== arbitrationSpec.datasetId || comparison.baseline.specId !== frozenSpec.spec.specId
+    || comparison.baseline.outcomeId !== runReport.report.outcomeId || comparison.baseline.netPnl !== baselineNetPnl
+    || comparison.execution.takerFeeRate !== "0.0005"
+  ) {
+    throw new Error("Reading a saved stress child must resolve its original baseline and assumptions.");
+  }
+  if (
+    !savedScenario || savedScenario.outcome.runId !== stress.outcome.runId || savedScenario.outcome.outcomeId !== stress.outcome.outcomeId
+    || savedScenario.scenario.takerFeeRate !== stress.scenario.takerFeeRate || savedScenario.outcome.netPnl !== stressedNetPnl
+    || savedScenario.netPnlDelta !== stress.netPnlDelta || !savedScenario.outcome.evidence.provenance.includes("test-fixture")
+  ) {
+    throw new Error("The stress comparison did not retain the saved scenario, net PnL delta or fixture provenance.");
+  }
+
   const researchBars = Array.from({ length: 80 }, (_, index) => {
     const close = 100 + Math.sin(index / 2.7) * 8 + Math.sin(index / 7) * 3 + index * 0.03;
     return { timestamp: index * 60_000, open: close, high: close + 1, low: close - 1, close, volume: index + 1 };
@@ -342,6 +387,13 @@ try {
   for (const call of blocked) {
     if (!(await client.callTool(call)).isError) throw new Error(`MCP Replay/live boundary failed for ${call.name}.`);
   }
+  for (const call of [stressCall, stressReadCall]) {
+    const blockedStress = await client.callTool(call);
+    const message = blockedStress.content.find((item) => item.type === "text");
+    if (!blockedStress.isError || message?.type !== "text" || !message.text.includes("Replay")) {
+      throw new Error(`MCP did not refuse ${call.name} during Replay.`);
+    }
+  }
   const blockedSweep = await client.callTool({ name: "get_research_sweep", arguments: { sweep_id: "hidden" } });
   const blockedSweepText = blockedSweep.content.find((item) => item.type === "text");
   if (!blockedSweep.isError || !blockedSweepText || blockedSweepText.type !== "text" || JSON.parse(blockedSweepText.text).error?.code !== "RESEARCH_OPERATION_FAILED") throw new Error("MCP research errors must use the stable versioned envelope.");
@@ -356,7 +408,7 @@ try {
     status: "ok",
     transport: "official SDK stdio client",
     toolCount: names.length,
-    invocations: ["get_workspace_context", "research_question prompt", "agent-guide resource", "list_strategies", "create_strategy", "get_strategy", "get_portfolio", "get_market_data", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "prepare_order"],
+    invocations: ["get_workspace_context", "research_question prompt", "agent-guide resource", "list_strategies", "create_strategy", "get_strategy", "get_portfolio", "get_market_data", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "run_arbitrage_stress", "get_arbitrage_stress", "prepare_order"],
     replayBoundaries: true,
     isolatedDatabase: true,
   }));

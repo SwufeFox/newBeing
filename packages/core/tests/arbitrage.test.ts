@@ -460,6 +460,62 @@ describe("shared execution liquidity", () => {
     expect(engine.report(T0 + 4).legs.map((leg) => leg.filled)).toEqual(["2", "2"]);
   });
 
+  it("shares a cumulative fraction of recorded depth across legs and absolute updates", () => {
+    const stressLegs = legs.map((leg) => ({ ...leg, quantity: "3" }));
+    const spec = specFor(stressLegs, fundedCash, {
+      execution: { ...execution, cancelDelayMs: 2 }, terminalPolicy: "leave-open",
+    });
+    const snapshot = (offset: number, quantity: string): MarketEvent => event(`snapshot-${offset}`, rule.key, T0 + offset, {
+      kind: "book-snapshot", bids: [], asks: [{ price: "100", quantity }],
+    });
+    const delta = (offset: number, quantity: string): MarketEvent => event(`delta-${offset}`, rule.key, T0 + offset, {
+      kind: "book-delta", side: "ask", price: "100", quantity,
+    });
+    const events = [snapshot(0, "7"), snapshot(1, "7"), delta(2, "7"), delta(3, "6"), delta(4, "7"), snapshot(5, "8")];
+    const stressed = { ...spec, execution: { ...spec.execution, bookLiquidityFraction: "0.5" } };
+    const baseline = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events });
+    expect(baseline.report(T0 + 5).legs.map((leg) => leg.filled)).toEqual(["3", "3"]);
+
+    const input = { spec: stressed, instruments: { [rule.key]: rule }, events };
+    const engine = ArbitrageEngine.replay(input, events.slice(0, 5));
+    expect(engine.report(T0 + 4).legs.map((leg) => leg.filled)).toEqual(["3", "0"]);
+
+    engine.apply(events[5]!);
+    expect(engine.state.fills).toEqual(ArbitrageEngine.replay(input).state.fills);
+    expect(engine.report(T0 + 5).legs.map((leg) => leg.filled)).toEqual(["3", "1"]);
+
+    engine.requestCancel("second", T0 + 6);
+    engine.apply(delta(7, "10"));
+    engine.apply(delta(8, "12"));
+    expect(engine.report(T0 + 8).legs[1]).toMatchObject({ filled: "2", status: "cancelled", lateReports: 1 });
+  });
+
+  it("uses observed crossing depth and maker queues when aggressive capacity is zero", () => {
+    const first = marketLeg("queued", rule.key, "buy", "1");
+    const second = marketLeg("crossing", rule.key, "buy", "1");
+    const spec = specFor([
+      { ...first, orderType: "limit", limitPrice: "99", postOnly: true },
+      { ...second, orderType: "limit", limitPrice: "100", postOnly: true },
+      marketLeg("aggressive", rule.key, "buy", "1"),
+    ], fundedCash, {
+      execution: { ...execution, bookLiquidityFraction: "0", queueModel: "queue-position" }, terminalPolicy: "leave-open",
+    });
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [
+      event("book", rule.key, T0, { kind: "book-snapshot", bids: [{ price: "99", quantity: "2" }], asks: [{ price: "100", quantity: "5" }] }),
+    ] });
+    expect(engine.report(T0).legs[1]).toMatchObject({ status: "rejected", reasons: ["POST_ONLY_WOULD_CROSS"] });
+
+    engine.apply(event("queue", rule.key, T0 + 1, { kind: "trade", price: "99", quantity: "2", aggressor: "sell", tradeId: "queue" }));
+    expect(engine.state.fills).toHaveLength(0);
+    engine.apply(event("fill", rule.key, T0 + 2, { kind: "trade", price: "99", quantity: "1", aggressor: "sell", tradeId: "fill" }));
+    expect(engine.state.fills).toMatchObject([{ clientOrderId: "queued", quantity: "1", liquidity: "maker", reason: "trade" }]);
+  });
+
+  it.each(["-0.01", "1.01", "NaN"])("rejects an invalid book liquidity fraction %s", (bookLiquidityFraction) => {
+    const spec = specFor(legs, fundedCash, { execution: { ...execution, bookLiquidityFraction } });
+    expect(() => ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [] })).toThrow(/book liquidity fraction/i);
+  });
+
   it.each(["trade-through", "queue-position", "depth-share"] as const)("shares each recorded print under %s without replaying its volume", (queueModel) => {
     const makerLegs = legs.map((leg): BasketLeg => ({ ...leg, orderType: "limit", limitPrice: "100", postOnly: true }));
     const spec = specFor(makerLegs, fundedCash, { execution: { ...execution, queueModel, depthShare: "0.75" }, terminalPolicy: "leave-open" });
@@ -507,6 +563,23 @@ describe("quotes, cash limits and markout", () => {
       ["sell", "90", "quote"], ["buy", "110", "quote"],
     ]);
     expect(engine.report(T0 + 3).risk.breaches).toContain(`QUOTE_ONLY_FILL:${rule.key}`);
+  });
+
+  it("waits for sized book depth when the liquidity fraction is explicitly configured", () => {
+    const rule = instrument({ key: "binance:SIZED", venue: "binance", productId: "SIZED" });
+    const legs = [marketLeg("buy", rule.key, "buy", "1"), marketLeg("sell", rule.key, "sell", "1")];
+    const spec = specFor(legs, fundedCash, { execution: { ...execution, bookLiquidityFraction: "1" }, terminalPolicy: "leave-open" });
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [
+      event("quote", rule.key, T0, { kind: "quote", bid: "99", ask: "100" }),
+    ] });
+    expect(engine.state.fills).toHaveLength(0);
+    engine.apply(event("book", rule.key, T0 + 1, {
+      kind: "book-snapshot", bids: [{ price: "98", quantity: "1" }], asks: [{ price: "101", quantity: "1" }],
+    }));
+    expect(engine.state.fills).toMatchObject([
+      { side: "buy", price: "101", quantity: "1", reason: "book" },
+      { side: "sell", price: "98", quantity: "1", reason: "book" },
+    ]);
   });
 
   it("uses index observations for valuation without letting them drive a modeled terminal fill", () => {

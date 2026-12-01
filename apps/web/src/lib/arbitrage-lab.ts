@@ -92,3 +92,10 @@ export function legStatusLabel(status: string): string {
     default: return status;
   }
 }
+
+export async function readArbitrageJson<T>(url: string, options: RequestInit, unavailable: string): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", ...options });
+  const payload = await response.json().catch(() => { throw new Error(unavailable); });
+  if (!response.ok) throw new Error((payload as { error?: string } | null)?.error ?? unavailable);
+  return payload as T;
+}

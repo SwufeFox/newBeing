@@ -3,10 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, FlaskConical, Play, RefreshCcw, ShieldAlert } from "lucide-react";
 import type { RunReport } from "@newbeing/core";
+import { ArbitrageStress } from "@/components/arbitrage-stress";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  evidenceLabel, formatArbitrageAmount, formatSignedAmount, legStatusLabel,
+  evidenceLabel, formatArbitrageAmount, formatSignedAmount, legStatusLabel, readArbitrageJson,
   type ArbitrageOpportunity, type ArbitrageOpportunityLeg, type ArbitrageOverview,
 } from "@/lib/arbitrage-lab";
 import { useCopy } from "@/lib/i18n";
@@ -18,7 +19,7 @@ interface ArbitrageCopy {
   refresh: string; loading: string; empty: string;
   instruments: string; datasets: string;
   run: string; resume: string; runLoading: string;
-  reportLoading: string; reportEmpty: string;
+  reportLoading: string; reportEmpty: string; viewReport: string;
   net: string; pnlUnavailable: string; reconciled: string; notReconciled: string;
   awaitingSettlement: string; settlementMissing: string;
   fees: string; funding: string; fundingMissing: string;
@@ -42,7 +43,7 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     refresh: "Refresh", loading: "Reading local arbitrage store…", empty: "Nothing recorded yet.",
     instruments: "Rule versions", datasets: "Event datasets",
     run: "Run frozen experiment", resume: "Resume interrupted run", runLoading: "Running frozen experiment…",
-    reportLoading: "Loading run evidence…", reportEmpty: "No run evidence yet.",
+    reportLoading: "Loading run evidence…", reportEmpty: "No run evidence yet.", viewReport: "View saved evidence",
     net: "Net PnL", pnlUnavailable: "Unavailable", reconciled: "Reconciled", notReconciled: "Not reconciled",
     awaitingSettlement: "Awaiting official settlement", settlementMissing: "The recorded events ended without settlement evidence for the open positions.",
     fees: "Fees", funding: "Funding", fundingMissing: "Funding not recorded",
@@ -64,7 +65,7 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     refresh: "刷新", loading: "正在读取本地套利存储…", empty: "尚无记录。",
     instruments: "规则版本", datasets: "事件数据集",
     run: "运行冻结实验", resume: "恢复中断的运行", runLoading: "正在运行冻结实验…",
-    reportLoading: "正在读取运行证据…", reportEmpty: "尚无运行证据。",
+    reportLoading: "正在读取运行证据…", reportEmpty: "尚无运行证据。", viewReport: "查看已保存的证据",
     net: "净收益", pnlUnavailable: "暂不可用", reconciled: "已对账", notReconciled: "未对账",
     awaitingSettlement: "等待官方结算", settlementMissing: "记录结束时仍缺少未平仓头寸的结算证据。",
     fees: "费用", funding: "资金费", fundingMissing: "未记录资金费",
@@ -91,14 +92,7 @@ const PANELS = ["opportunities", "experiments", "evidence"] as const;
 type LoadResult<T> = { data: T } | { error: string };
 type RefreshResult<T> = { refreshToken: number; result: LoadResult<T> };
 type OverviewRead = { refreshToken: number; data: ArbitrageOverview | null; error: string | null };
-type ReportResult = RefreshResult<RunReport> & { runId: string; outcomeId: string };
-
-async function readArbitrageJson<T>(url: string, options: RequestInit, unavailable: string): Promise<T> {
-  const response = await fetch(url, { cache: "no-store", ...options });
-  const payload = await response.json().catch(() => { throw new Error(unavailable); });
-  if (!response.ok) throw new Error((payload as { error?: string } | null)?.error ?? unavailable);
-  return payload as T;
-}
+type ReportResult = RefreshResult<RunReport> & { runId: string };
 
 async function readOverview(signal: AbortSignal): Promise<ArbitrageOverview> {
   const [instruments, datasets, experiments, runs] = await Promise.all([
@@ -118,7 +112,7 @@ export function ArbitrageLab(): React.JSX.Element {
   const [reportRead, setReportRead] = useState<ReportResult | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [selectedRun, setSelectedRun] = useState<RunReport | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const tabsRef = useRef<HTMLDivElement>(null);
   const evidenceTabRef = useRef<HTMLButtonElement>(null);
@@ -175,17 +169,17 @@ export function ArbitrageLab(): React.JSX.Element {
     return () => controller.abort();
   }, [datasetId, refreshToken]);
 
-  const latestRun = overview?.runs.find((run) => run.hasReport);
-  const latestRead = reportRead !== null && reportRead.runId === latestRun?.runId && reportRead.outcomeId === latestRun.outcomeId
-    ? reportRead : null;
-  const report = selectedRun ?? (latestRead && "data" in latestRead.result ? latestRead.result.data : null);
-  const reportError = latestRead?.refreshToken === refreshToken && "error" in latestRead.result ? latestRead.result.error : null;
+  const activeRun = overview?.runs.find((run) => run.hasReport && (selectedRunId === null || run.runId === selectedRunId));
+  const activeRunId = selectedRunId ?? activeRun?.runId;
+  const activeRead = reportRead?.runId === activeRunId ? reportRead : null;
+  const report = activeRead && "data" in activeRead.result
+    && (activeRun === undefined || activeRun.outcomeId === activeRead.result.data.outcomeId) ? activeRead.result.data : null;
+  const reportError = activeRead?.refreshToken === refreshToken && "error" in activeRead.result ? activeRead.result.error : null;
   const shouldReadReport = panel === "evidence" && report === null && reportError === null;
-  const runId = shouldReadReport ? latestRun?.runId : undefined;
-  const outcomeId = shouldReadReport ? latestRun?.outcomeId : undefined;
+  const runId = shouldReadReport ? activeRunId : undefined;
 
   useEffect(() => {
-    if (runId === undefined || outcomeId === undefined) return;
+    if (runId === undefined) return;
     const controller = new AbortController();
     const { signal } = controller;
     const readReport = async (): Promise<void> => {
@@ -199,11 +193,21 @@ export function ArbitrageLab(): React.JSX.Element {
       } catch (caught) {
         result = { error: caught instanceof Error ? caught.message : REPORT_UNAVAILABLE };
       }
-      if (!signal.aborted) setReportRead({ runId, outcomeId, refreshToken, result });
+      if (!signal.aborted) setReportRead({ runId, refreshToken, result });
     };
     void readReport();
     return () => controller.abort();
-  }, [runId, outcomeId, refreshToken]);
+  }, [runId, refreshToken]);
+
+  const showEvidence = (id: string): void => {
+    setSelectedRunId(id);
+    setPanel("evidence");
+    const evidenceTab = evidenceTabRef.current;
+    // Move focus out of the Experiments panel when it is about to close.
+    if (evidenceTab?.getAttribute("aria-selected") === "false" && tabsRef.current?.contains(document.activeElement)) {
+      evidenceTab.focus();
+    }
+  };
 
   const runExperiment = async (specId: string, resume: boolean): Promise<void> => {
     if (busy) return;
@@ -216,13 +220,8 @@ export function ArbitrageLab(): React.JSX.Element {
         body: JSON.stringify({ specId, resume }),
       }, RUN_FAILED);
       if (!report) throw new Error(RUN_FAILED);
-      setSelectedRun(report);
-      setPanel("evidence");
-      const evidenceTab = evidenceTabRef.current;
-      // Programmatic selection must move focus out of the panel it hides.
-      if (evidenceTab?.getAttribute("aria-selected") === "false" && tabsRef.current?.contains(document.activeElement)) {
-        evidenceTab.focus();
-      }
+      setReportRead({ runId: report.runId, refreshToken, result: { data: report } });
+      showEvidence(report.runId);
       reload();
     } catch (caught) {
       setActionError(caught instanceof Error ? caught.message : RUN_FAILED);
@@ -335,18 +334,24 @@ export function ArbitrageLab(): React.JSX.Element {
               {busy && <p className="arbitrage-lab-note" role="status">{copy.runLoading}</p>}
               {overview === null ? overviewError === null && <p className="arbitrage-lab-note">{copy.loading}</p> : overview.experiments.length === 0 ? <p className="arbitrage-lab-note">{copy.empty}</p> : (
                 <ul className="arbitrage-lab-list">
-                  {overview.experiments.map((experiment) => (
-                    <li key={experiment.specId}>
-                      <div>
-                        <p className="arbitrage-lab-hypothesis"><FlaskConical size={14} aria-hidden /> {experiment.hypothesis}</p>
-                        <p className="arbitrage-lab-note mono">{experiment.specId.slice(0, 20)}… · {new Date(experiment.createdAt).toISOString()}</p>
-                      </div>
-                      <div className="arbitrage-lab-list-actions">
-                        <Button size="sm" icon={<Play size={14} />} aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, false)}>{copy.run}</Button>
-                        <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, true)}>{copy.resume}</Button>
-                      </div>
-                    </li>
-                  ))}
+                  {overview.experiments.map((experiment) => {
+                    const savedRun = overview.runs.find((run) => run.specId === experiment.specId && run.hasReport);
+                    return (
+                      <li key={experiment.specId}>
+                        <div>
+                          <p className="arbitrage-lab-hypothesis"><FlaskConical size={14} aria-hidden /> {experiment.hypothesis}</p>
+                          <p className="arbitrage-lab-note mono">{experiment.specId.slice(0, 20)}… · {new Date(experiment.createdAt).toISOString()}</p>
+                        </div>
+                        <div className="arbitrage-lab-list-actions">
+                          <Button size="sm" icon={<Play size={14} />} aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, false)}>{copy.run}</Button>
+                          <Button size="sm" variant="outline" aria-disabled={busy} onClick={() => void runExperiment(experiment.specId, true)}>{copy.resume}</Button>
+                          {savedRun && (
+                            <Button size="sm" variant="outline" onClick={() => showEvidence(savedRun.runId)}>{copy.viewReport}</Button>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
@@ -355,9 +360,12 @@ export function ArbitrageLab(): React.JSX.Element {
 
         <TabsContent value="evidence" className="arbitrage-lab-panel">
           <div className="arbitrage-lab-grid">
-            {report !== null ? <RunEvidence report={report} copy={copy} />
+            {report !== null ? <>
+              <RunEvidence report={report} copy={copy} />
+              {panel === "evidence" && <ArbitrageStress key={report.specId} specId={report.specId} refreshToken={refreshToken} />}
+            </>
               : reportError !== null ? <LabError message={reportError} />
-              : latestRun !== undefined || (overview === null && overviewError === null)
+              : activeRunId !== undefined || (overview === null && overviewError === null)
                 ? <p className="arbitrage-lab-note" role="status">{copy.reportLoading}</p>
                 : overviewError === null && <p className="arbitrage-lab-note">{copy.reportEmpty}</p>}
           </div>

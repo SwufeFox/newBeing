@@ -2,7 +2,7 @@
 
 The Arbitrage Lab researches one **mechanism hypothesis** at a time, not a return curve. An experiment freezes a hypothesis, a multi-leg basket, instrument rule versions, recorded market events, an execution model, per-account capital and pre-declared falsification conditions; a run replays those events deterministically and reconciles the result against its own ledger.
 
-Route: `/arbitrage`. MCP exposes the same use cases through `list_arbitrage_*`, `freeze_arbitrage_experiment`, `run_arbitrage_experiment` and `get_arbitrage_run`; there is no second implementation.
+The browser workbench is at `/arbitrage`. MCP exposes the same use cases through the `*_arbitrage_*` tools, including frozen runs and stress comparisons.
 
 ## What exists today
 
@@ -18,6 +18,7 @@ Route: `/arbitrage`. MCP exposes the same use cases through `list_arbitrage_*`, 
 | Markout | 30s / 5m / 15m samples in settlement currency, sized by the contract multiplier and kept separate from net PnL | engine `matureMarkouts` |
 | Bounded capture | public spot depth and native derivatives quotes, per-response receive time, event/duration/byte limits, cancellation, and retention of events recorded before a later public-read failure | `packages/application/src/capture.ts` |
 | Run persistence and resume | Version 2 checkpoints store a running fill digest. Resume replays and verifies the saved prefix, including checkpoints with inline fills from a matching build | `runFrozenExperiment` |
+| Paired stress tests | Replays explicit fee, latency, depth, and size assumptions against one baseline, then saves each scenario with its own spec and outcome IDs | `runArbitrageStress`, Evidence → Stress test |
 | UI | `/arbitrage` loads spreads and run evidence when their respective panels are selected | `apps/web/src/components/arbitrage-lab.tsx` |
 
 ## Usage
@@ -46,6 +47,22 @@ curl -X POST http://127.0.0.1:3000/api/arbitrage/runs -H 'Content-Type: applicat
 ```
 
 `experiment.json` declares `hypothesis`, `datasetId`, `instrumentKeys`, `legs`, `policy`, `execution`, `capital`, `terminalPolicy`, `falsification` and `evidence`. See `packages/mcp/src/arbitrage-tools.ts` for the exact field names the MCP tool uses, and `/api/arbitrage/experiments` for the camelCase HTTP form.
+
+### Paired stress tests
+
+Run the frozen baseline and open **Evidence → Stress test**. To reopen a completed baseline or scenario from **Experiments**, select **View saved evidence**. Give the scenario a label and change at least one assumption. Each scenario keeps the baseline's event dataset, sample window, rule hashes, capital, terminal policy, and falsification conditions. An identical request reuses its saved scenario identity and first publication time.
+
+```sh
+curl -X POST http://127.0.0.1:3000/api/arbitrage/stress \
+  -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:3000' \
+  -d '{"specId":"<baseline spec ID>","scenario":{"label":"Higher fees and thinner book","takerFeeRate":"0.0015","bookLiquidityFraction":"0.25"}}'
+```
+
+`makerFeeRate` and `takerFeeRate` are absolute decimal fractions of notional. `orderDelayMs` is an absolute submit delay in milliseconds. `sizeMultiplier` scales every leg in its native units and the resulting sizes must satisfy each venue's lot rules. Setting `bookLiquidityFraction` in `[0, 1]` lets aggressive orders share that fraction of the recorded depth at each price. Only increases in observed size replenish available depth at an existing price, even at fraction `1`. Leaving the field empty inherits the baseline's snapshot behavior. Resting maker queues and last-mark terminal closes keep their declared execution rules.
+
+Capacity and depth scenarios require size evidence for the affected legs inside the frozen sample. Capacity on a post-only leg requires recorded trades. The comparison gives a net PnL difference only when both runs finish with comparable, reconciled PnL in the same currency. The output includes per-leg fills, residual exposure, risk, and evidence provenance.
+
+Read the latest 20 scenarios with `GET /api/arbitrage/stress?specId=<spec ID>` or `get_arbitrage_stress`. The MCP mutation is `run_arbitrage_stress`, which takes `spec_id` and uses snake_case for scenario fields. A baseline or scenario spec ID resolves to the same comparison. Saved comparisons remain readable after a build change. Running new scenarios requires the build recorded by the baseline or a new baseline frozen on the current build.
 
 ## Binding rules
 

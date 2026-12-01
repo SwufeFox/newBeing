@@ -4208,7 +4208,8 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
   flex-direction: column;
   gap: var(--s-3);
   padding: var(--s-3);
-  min-height: 100dvh;
+  height: 100dvh;
+  overflow-y: auto;
   background: var(--c-canvas);
   color: var(--c-fg);
 }
@@ -4342,6 +4343,119 @@ select.nb-select-bare:disabled { color: var(--c-fg-4); cursor: not-allowed; }
 .arbitrage-lab-falsification > li.triggered { color: var(--c-warn); }
 .arbitrage-lab-raw summary { cursor: pointer; font-family: var(--f-mono); font-size: var(--t-meta); }
 .arbitrage-lab-raw[open] summary { margin-bottom: var(--s-2); }
+
+.arbitrage-stress {
+  grid-column: 1 / -1;
+  display: block;
+  overflow-wrap: anywhere;
+}
+.arbitrage-stress summary {
+  min-height: var(--row-h);
+  align-content: center;
+  padding-inline: var(--s-2);
+  cursor: pointer;
+}
+.arbitrage-stress summary:hover {
+  color: var(--ak-signal-info);
+  background: var(--ak-surface-muted);
+}
+.arbitrage-stress > summary h2 {
+  display: inline;
+  font-family: var(--ak-font-command);
+  font-size: var(--t-h2);
+}
+.arbitrage-stress[open] { border-inline-start-color: var(--ak-signal-info); }
+.arbitrage-stress-body,
+.arbitrage-stress-comparison,
+.arbitrage-stress-detail {
+  display: grid;
+  gap: var(--s-3);
+  min-width: 0;
+}
+.arbitrage-stress-body { margin-top: var(--s-2); }
+.arbitrage-stress-comparison > h3 {
+  font-size: var(--t-body);
+  font-weight: 600;
+}
+.arbitrage-stress-form {
+  display: grid;
+  justify-items: start;
+  gap: var(--s-3);
+  padding-block: var(--s-3);
+  border-block: var(--line) solid var(--ak-border);
+}
+.arbitrage-stress-fields,
+.arbitrage-stress-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: var(--s-2) var(--s-3);
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+}
+.arbitrage-stress-field,
+.arbitrage-stress-field .ak-input {
+  width: 100%;
+  min-width: 0;
+}
+.arbitrage-stress-field .ak-input { font-family: var(--ak-font-mono); }
+.arbitrage-stress-form .nb-button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+.arbitrage-stress-values dt { color: var(--ak-text-secondary); font-size: var(--t-label); }
+.arbitrage-stress-values dd { margin: 0; font-variant-numeric: tabular-nums; }
+.arbitrage-stress-outcome {
+  min-width: 0;
+  border: var(--line) solid var(--ak-border);
+  background: var(--ak-surface-sunken);
+}
+.arbitrage-stress-outcome[open] > summary {
+  border-bottom: var(--line) solid var(--ak-border);
+  background: var(--ak-surface-muted);
+}
+.arbitrage-stress-row {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  align-items: center;
+  gap: var(--s-1) var(--s-3);
+  width: calc(100% - 1.5em);
+  padding-block: var(--s-2);
+  vertical-align: middle;
+}
+.arbitrage-stress-label { display: grid; gap: var(--s-1); }
+.arbitrage-stress-metric {
+  display: grid;
+  gap: var(--s-1);
+  font: var(--t-label) var(--ak-font-mono);
+}
+.arbitrage-stress-metric > small {
+  color: var(--ak-text-secondary);
+  font: var(--t-meta) var(--ak-font-sans);
+}
+.arbitrage-stress-detail { padding: var(--s-3); }
+.arbitrage-stress-detail h4 { margin: 0; font-size: var(--t-label); font-weight: 600; }
+.arbitrage-stress-legs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: var(--s-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.arbitrage-stress-legs > li {
+  display: grid;
+  gap: var(--s-1);
+  padding: var(--s-2);
+  border: var(--line) solid var(--ak-border);
+}
+@media (max-width: 640px) {
+  .arbitrage-stress-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .arbitrage-stress-label { grid-column: 1 / -1; }
+}
+@media (max-width: 640px), (hover: none), (pointer: coarse) {
+  .arbitrage-stress summary,
+  .arbitrage-stress-field .ak-input,
+  .arbitrage-stress-form .nb-button { min-height: 44px; }
+}
+
 @media (max-width: 640px), (hover: none), (pointer: coarse) {
   .arbitrage-lab-tabs .arbitrage-lab-tab,
   .arbitrage-lab-actions .nb-button,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
-import type { ExperimentSpec, InstrumentSpecVersion, RunCheckpoint, RunReport } from "@newbeing/core";
+import { and, desc, eq, gte, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import type { ArbitrageStressAssumptions, ExperimentSpec, InstrumentSpecVersion, RunCheckpoint, RunReport } from "@newbeing/core";
 import { canonicalJson } from "@newbeing/core";
 import { withArbitrageWrite } from "./arbitrage-write.js";
 import { getDatabase, type NewBeingDatabase } from "./db.js";
@@ -130,20 +130,27 @@ export function listInstrumentSpecs(limit = 50): Array<{ key: string; venue: str
 
 /** Freeze an experiment already bound by the caller to a dataset and instrument hashes. */
 export function saveExperimentSpec(spec: ExperimentSpec): string {
-  if (!spec.specId || !/^sha256:[a-f0-9]{64}$/.test(spec.datasetId)) throw new Error("An experiment requires a spec ID and an immutable event dataset.");
-  const payload = canonicalJson(spec);
   return withArbitrageWrite((db) => {
-    const existing = db.select().from(arbitrageExperiments).where(eq(arbitrageExperiments.specId, spec.specId)).get();
-    if (existing) {
-      if (existing.payload !== payload) throw new Error("An experiment spec ID is write-once; changed inputs require a new spec.");
-      return spec.specId;
-    }
-    db.insert(arbitrageExperiments).values({
-      specId: spec.specId, parentSpecId: spec.parentSpecId, datasetId: spec.datasetId,
-      hypothesis: spec.hypothesis, payload, createdAt: spec.createdAt,
-    }).run();
+    publishExperimentSpec(db, spec);
     return spec.specId;
   });
+}
+
+function publishExperimentSpec(db: NewBeingDatabase, spec: ExperimentSpec, reuseCreatedAt = false): string {
+  if (!spec.specId || !/^sha256:[a-f0-9]{64}$/.test(spec.datasetId)) throw new Error("An experiment requires a spec ID and an immutable event dataset.");
+  const existing = db.select().from(arbitrageExperiments).where(eq(arbitrageExperiments.specId, spec.specId)).get();
+  const published = reuseCreatedAt && existing ? { ...spec, createdAt: existing.createdAt } : spec;
+  const { createdAt } = published;
+  const payload = canonicalJson(published);
+  if (existing) {
+    if (existing.payload !== payload) throw new Error("An experiment spec ID is write-once; changed inputs require a new spec.");
+  } else {
+    db.insert(arbitrageExperiments).values({
+      specId: spec.specId, parentSpecId: spec.parentSpecId, datasetId: spec.datasetId,
+      hypothesis: spec.hypothesis, payload, createdAt,
+    }).run();
+  }
+  return createdAt;
 }
 
 export function getExperimentSpec(specId: string): ExperimentSpec | undefined {
@@ -176,20 +183,31 @@ export function saveRunCheckpoint(checkpoint: RunCheckpoint): void {
 /** Publish a finished run once. Re-publishing identical output is a no-op; different
  *  output under one run ID would mean the frozen inputs were not actually frozen. */
 export function saveRunReport(report: RunReport): void {
+  withArbitrageWrite((db) => publishRunReport(db, report));
+}
+
+function publishRunReport(db: NewBeingDatabase, report: RunReport): void {
   const payload = canonicalJson(report);
-  withArbitrageWrite((db) => {
-    const existing = db.select({ report: arbitrageRuns.report }).from(arbitrageRuns).where(eq(arbitrageRuns.runId, report.runId)).get();
-    if (existing) {
-      if (existing.report !== null && existing.report !== payload) throw new Error("Run output drift detected; the run ID already holds different results.");
-      // A published report supersedes any partial checkpoint: resuming it would replay
-      // a prefix whose fills are already accounted for in the report.
-      db.update(arbitrageRuns).set({ status: report.status, report: payload, outcomeId: report.outcomeId, checkpoint: null }).where(eq(arbitrageRuns.runId, report.runId)).run();
-      return;
-    }
-    db.insert(arbitrageRuns).values({
-      runId: report.runId, specId: report.specId, outcomeId: report.outcomeId, status: report.status,
-      checkpoint: null, report: payload, createdAt: report.createdAt,
-    }).run();
+  const existing = db.select({ report: arbitrageRuns.report }).from(arbitrageRuns).where(eq(arbitrageRuns.runId, report.runId)).get();
+  if (existing) {
+    if (existing.report !== null && existing.report !== payload) throw new Error("Run output drift detected; the run ID already holds different results.");
+    // A published report supersedes any partial checkpoint.
+    db.update(arbitrageRuns).set({ status: report.status, report: payload, outcomeId: report.outcomeId, checkpoint: null }).where(eq(arbitrageRuns.runId, report.runId)).run();
+    return;
+  }
+  db.insert(arbitrageRuns).values({
+    runId: report.runId, specId: report.specId, outcomeId: report.outcomeId, status: report.status,
+    checkpoint: null, report: payload, createdAt: report.createdAt,
+  }).run();
+}
+
+/** Publish the child and its result together. A retry keeps its first publication time. */
+export function saveArbitrageStressRun(spec: ExperimentSpec & { parentSpecId: string; stressScenario: ArbitrageStressAssumptions }, report: RunReport): string {
+  if (report.specId !== spec.specId || report.runId !== spec.specId) throw new Error("A stress run requires its own experiment spec.");
+  return withArbitrageWrite((db) => {
+    const createdAt = publishExperimentSpec(db, spec, true);
+    publishRunReport(db, report);
+    return createdAt;
   });
 }
 
@@ -209,4 +227,21 @@ export function listRuns(limit = 20): StoredRun[] {
     status: arbitrageRuns.status, createdAt: arbitrageRuns.createdAt,
     hasReport: sql<number>`${arbitrageRuns.report} IS NOT NULL`.mapWith(Boolean),
   }).from(arbitrageRuns).orderBy(desc(arbitrageRuns.createdAt)).limit(Math.max(1, Math.min(100, limit))).all();
+}
+
+export function listArbitrageStressRuns(parentSpecId: string): Array<{ scenario: ArbitrageStressAssumptions; createdAt: string; report: RunReport }> {
+  return getDatabase().select({
+    scenario: sql<string>`json_extract(${arbitrageExperiments.payload}, '$.stressScenario')`,
+    createdAt: arbitrageExperiments.createdAt,
+    report: arbitrageRuns.report,
+  }).from(arbitrageExperiments)
+    .innerJoin(arbitrageRuns, eq(arbitrageRuns.runId, arbitrageExperiments.specId))
+    .where(and(eq(arbitrageExperiments.parentSpecId, parentSpecId), isNotNull(arbitrageRuns.report),
+      sql`json_type(${arbitrageExperiments.payload}, '$.stressScenario') = 'object'`))
+    .orderBy(desc(arbitrageExperiments.createdAt), desc(arbitrageExperiments.specId)).limit(20).all()
+    .map(({ scenario, createdAt, report }) => ({
+      scenario: JSON.parse(scenario) as ArbitrageStressAssumptions,
+      createdAt,
+      report: JSON.parse(report!) as RunReport,
+    }));
 }

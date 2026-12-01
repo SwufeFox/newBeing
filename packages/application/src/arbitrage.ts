@@ -1,17 +1,18 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { Decimal } from "decimal.js";
+import { z } from "zod";
 import {
-  ArbitrageEngine, arbDecimal, arbString, assertNoFixtureSubstitution, canonicalJson,
-  type BasketLeg, type BasketPolicy, type CapitalAllocation, type EventDatasetManifest,
-  type ExecutionModel, type ExperimentSpec, type FalsificationCondition, type InstrumentSpecVersion,
+  ARB_PRECISION, ArbitrageEngine, arbDecimal, arbitrageNetPnlDelta, arbPositive, arbString, assertNoFixtureSubstitution, canonicalJson,
+  type ArbitrageStressAssumptions, type BasketLeg, type BasketPolicy, type CapitalAllocation, type EngineInput,
+  type EventDatasetManifest, type ExecutionModel, type ExperimentSpec, type FalsificationCondition, type InstrumentSpecVersion,
   type MarketEvent, type Provenance, type RunCheckpoint, type RunReport, type TerminalPolicy,
 } from "@newbeing/core";
 import {
   getExperimentSpec as readExperimentSpec, getInstrumentSpec, getInstrumentSpecByHash,
   getRunCheckpoint as readRunCheckpoint, getRunReport as readRunReport, instrumentContentHash,
-  listEventDatasets as readEventDatasets, listExperimentSpecs as readExperimentSpecs,
+  listArbitrageStressRuns, listEventDatasets as readEventDatasets, listExperimentSpecs as readExperimentSpecs,
   listInstrumentSpecs as readInstrumentSpecs, listRuns as readRuns, loadEventDataset as readEventDataset,
-  saveExperimentSpec, saveRunCheckpoint, saveRunReport,
+  saveArbitrageStressRun, saveExperimentSpec, saveRunCheckpoint, saveRunReport,
 } from "@newbeing/storage";
 import { arbitrageImplementationHash, hashInput } from "./implementation.js";
 import { assertResearchAvailable, ResearchError } from "./research-inputs.js";
@@ -30,6 +31,40 @@ export interface ExperimentDraft {
   parentSpecId: string | null;
   /** Sample window inside the dataset; null means the whole dataset range. */
   sample: { startAt: number; endAt: number } | null;
+}
+
+const stressDecimal = z.string().regex(/^-?\d+(?:\.\d+)?$/).max(80);
+export const arbitrageStressScenarioSchema = z.object({
+  label: z.string().trim().min(1).max(80),
+  makerFeeRate: stressDecimal.optional(),
+  takerFeeRate: stressDecimal.optional(),
+  orderDelayMs: z.number().int().nonnegative().optional(),
+  bookLiquidityFraction: stressDecimal.optional(),
+  sizeMultiplier: stressDecimal.optional(),
+}).strict();
+
+export interface ArbitrageStressOutcome extends Pick<RunReport, "runId" | "specId" | "outcomeId" | "status" | "legs" | "residualExposure" | "evidence"> {
+  netPnl: string | null;
+  currency: string | null;
+  reconciled: boolean;
+  maxUnhedgedExposure: string;
+  nakedTimeMs: number;
+  breachCount: number;
+}
+
+export interface ArbitrageStressResult {
+  scenario: ArbitrageStressAssumptions;
+  outcome: ArbitrageStressOutcome;
+  netPnlDelta: string | null;
+  createdAt: string;
+}
+
+export interface ArbitrageStressComparison {
+  datasetId: string;
+  sample: ExperimentSpec["sample"];
+  execution: Pick<ExecutionModel, "makerFeeRate" | "takerFeeRate" | "orderDelayMs" | "bookLiquidityFraction">;
+  baseline: ArbitrageStressOutcome;
+  scenarios: ArbitrageStressResult[];
 }
 
 export * from "./implementation.js";
@@ -121,6 +156,11 @@ export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: (
 export function loadFrozenSpec(specId: string): ExperimentSpec {
   const spec = getExperimentSpec(specId);
   if (!spec) throw new ResearchError("Experiment spec not found.", 404);
+  assertFrozenImplementation(spec);
+  return spec;
+}
+
+function assertFrozenImplementation(spec: ExperimentSpec): void {
   const current = arbitrageImplementationHash();
   if (spec.implementation.hash !== current.hash) {
     throw new ResearchError(
@@ -129,7 +169,6 @@ export function loadFrozenSpec(specId: string): ExperimentSpec {
       { code: "ARBITRAGE_IMPLEMENTATION_DRIFT", nextAction: "Rerun the experiment as a new spec on the current implementation, or restore the recorded build." },
     );
   }
-  return spec;
 }
 
 function loadBoundInstruments(spec: ExperimentSpec): Record<string, InstrumentSpecVersion> {
@@ -161,14 +200,30 @@ export interface RunOptions {
  * checkpoint differs, so a crash cannot double-apply a fill, fee or settlement.
  */
 export function runFrozenExperiment(specId: string, options: RunOptions = {}): RunReport {
-  const spec = loadFrozenSpec(specId);
+  const report = executeFrozenRun(readFrozenRunInput(loadFrozenSpec(specId)), options);
+  const existing = readRunReport(report.runId);
+  if (existing && existing.outcomeId !== report.outcomeId) {
+    throw new ResearchError("Replaying the frozen experiment produced a different outcome; the implementation or inputs changed.", 409, {
+      code: "ARBITRAGE_OUTCOME_DRIFT",
+      nextAction: "Compare the saved report with this run and publish a new spec instead of overwriting the recorded result.",
+    });
+  }
+  saveRunReport(report);
+  return report;
+}
+
+function readFrozenRunInput(spec: ExperimentSpec): EngineInput {
   const instruments = loadBoundInstruments(spec);
   const dataset = readEventDataset(spec.datasetId);
   requireUsableDataset(dataset.manifest, spec.evidence.dataset);
   const events = dataset.events.filter((event) => event.observedAt >= spec.sample.startAt && event.observedAt <= spec.sample.endAt);
   if (events.length === 0) throw new ResearchError("The frozen dataset has no events inside the experiment sample.", 422);
+  return { spec, instruments, events, manifest: dataset.manifest };
+}
 
-  const engine = new ArbitrageEngine({ spec, instruments, events, manifest: dataset.manifest });
+function executeFrozenRun(input: EngineInput, options: RunOptions = {}): RunReport {
+  const { spec, events } = input;
+  const engine = new ArbitrageEngine(input);
   engine.submitBasket(spec.sample.startAt);
 
   let fillHash: Hash | undefined;
@@ -213,15 +268,134 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
   // The core supplies canonical identity material. Persist its digest so a run list
   // does not have to carry a second copy of each report inside the ID.
   report.outcomeId = `sha256:${createHash("sha256").update(report.outcomeId, "utf8").digest("hex")}`;
-  const existing = readRunReport(report.runId);
-  if (existing && existing.outcomeId !== report.outcomeId) {
-    throw new ResearchError("Replaying the frozen experiment produced a different outcome; the implementation or inputs changed.", 409, {
-      code: "ARBITRAGE_OUTCOME_DRIFT",
-      nextAction: "Compare the saved report with this run and publish a new spec instead of overwriting the recorded result.",
-    });
-  }
-  saveRunReport(report);
   return report;
+}
+
+function stressBaseline(specId: string): { spec: ExperimentSpec; report: RunReport } {
+  assertArbitrageAvailable();
+  const selected = readExperimentSpec(specId);
+  if (!selected) throw new ResearchError("Experiment spec not found.", 404);
+  const spec = selected.stressScenario === undefined ? selected
+    : selected.parentSpecId === null ? undefined : readExperimentSpec(selected.parentSpecId);
+  if (!spec || spec.stressScenario !== undefined) throw new ResearchError("Stress baseline not found.", 404);
+  const report = readRunReport(spec.specId);
+  if (!report) throw new ResearchError("Run the frozen baseline before starting a stress test.", 409);
+  return { spec, report };
+}
+
+function stressOutcome(report: RunReport): ArbitrageStressOutcome {
+  const { runId, specId, outcomeId, status, pnl, legs, residualExposure, risk, evidence } = report;
+  return {
+    runId, specId, outcomeId, status, legs, residualExposure, evidence,
+    netPnl: pnl.netPnl, currency: pnl.currency, reconciled: pnl.reconciled,
+    maxUnhedgedExposure: risk.maxUnhedgedExposure, nakedTimeMs: risk.nakedTimeMs, breachCount: risk.breaches.length,
+  };
+}
+
+function stressResult(baseline: RunReport, scenario: ArbitrageStressAssumptions, report: RunReport, createdAt: string): ArbitrageStressResult {
+  return { scenario, outcome: stressOutcome(report), netPnlDelta: arbitrageNetPnlDelta(baseline, report), createdAt };
+}
+
+/** Historical comparisons can be read after a build change. */
+export function getArbitrageStress(specId: string): ArbitrageStressComparison {
+  const { spec, report } = stressBaseline(specId);
+  const { makerFeeRate, takerFeeRate, orderDelayMs, bookLiquidityFraction } = spec.execution;
+  return {
+    datasetId: spec.datasetId, sample: spec.sample, baseline: stressOutcome(report),
+    execution: { makerFeeRate, takerFeeRate, orderDelayMs, ...(bookLiquidityFraction === undefined ? {} : { bookLiquidityFraction }) },
+    scenarios: listArbitrageStressRuns(spec.specId).map((entry) => stressResult(report, entry.scenario, entry.report, entry.createdAt)),
+  };
+}
+
+function stressAssumptions(base: ExperimentSpec, input: z.input<typeof arbitrageStressScenarioSchema>): ArbitrageStressAssumptions {
+  const parsed = arbitrageStressScenarioSchema.safeParse(input);
+  if (!parsed.success) throw new ResearchError("Invalid stress scenario assumptions.", 422);
+  const values = parsed.data;
+  const scenario: ArbitrageStressAssumptions = { label: values.label };
+  for (const field of ["makerFeeRate", "takerFeeRate", "bookLiquidityFraction"] as const) {
+    const raw = values[field];
+    if (raw === undefined) continue;
+    const limit = field === "bookLiquidityFraction" ? 1 : 0.1;
+    const value = arbDecimal(raw, field);
+    if (value.lt(0) || value.gt(limit)) throw new ResearchError(`${field} must be within [0, ${limit}].`, 422);
+    const baselineValue = base.execution[field];
+    if (baselineValue === undefined || !value.eq(arbDecimal(baselineValue, field))) scenario[field] = arbString(value);
+  }
+  if (values.orderDelayMs !== undefined && values.orderDelayMs !== base.execution.orderDelayMs) {
+    if (!Number.isSafeInteger(base.sample.endAt + values.orderDelayMs)) throw new ResearchError("Order delay exceeds the supported time range.", 422);
+    scenario.orderDelayMs = values.orderDelayMs;
+  }
+  if (values.sizeMultiplier !== undefined) {
+    const multiplier = arbPositive(values.sizeMultiplier, "size multiplier");
+    if (!multiplier.eq(1)) scenario.sizeMultiplier = arbString(multiplier);
+  }
+  if (Object.keys(scenario).length === 1) throw new ResearchError("Change at least one assumption from the baseline.", 422);
+  return scenario;
+}
+
+function assertStressLiquidity(input: EngineInput, baseline: RunReport, scenario: ArbitrageStressAssumptions): void {
+  if (scenario.bookLiquidityFraction === undefined && scenario.sizeMultiplier === undefined) return;
+  const { legs } = input.spec.basket;
+  if (scenario.bookLiquidityFraction !== undefined && legs.every((leg) => leg.postOnly)) {
+    throw new ResearchError("Book liquidity applies to legs that can execute against the recorded book.", 422);
+  }
+  const books = new Set<string>();
+  const trades = new Set<string>();
+  for (const event of input.events) {
+    if (event.payload.kind === "book-snapshot") books.add(event.instrumentKey);
+    if (event.payload.kind === "trade") trades.add(event.instrumentKey);
+  }
+  for (const leg of legs) {
+    if (!leg.postOnly && (!books.has(leg.instrumentKey) || baseline.risk.breaches.includes(`QUOTE_ONLY_FILL:${leg.instrumentKey}`))) {
+      throw new ResearchError(`Depth and capacity stress require recorded order-book sizes for ${leg.instrumentKey} without quote-only baseline fills.`, 422);
+    }
+    if (leg.postOnly && scenario.sizeMultiplier !== undefined && !trades.has(leg.instrumentKey)) {
+      throw new ResearchError(`Capacity stress requires recorded trades for post-only leg ${leg.clientOrderId}.`, 422);
+    }
+  }
+}
+
+/** Keep the baseline's exact inputs and vary only explicitly named assumptions. */
+export function runArbitrageStress(specId: string, assumptions: z.input<typeof arbitrageStressScenarioSchema>, dependencies: { now?: () => number } = {}): ArbitrageStressResult {
+  const { spec: base, report: baseline } = stressBaseline(specId);
+  assertFrozenImplementation(base);
+  const scenario = stressAssumptions(base, assumptions);
+  const input = readFrozenRunInput(base);
+  assertStressLiquidity(input, baseline, scenario);
+  const { makerFeeRate, takerFeeRate, orderDelayMs, bookLiquidityFraction, sizeMultiplier } = scenario;
+  const execution = {
+    ...base.execution,
+    makerFeeRate: makerFeeRate ?? base.execution.makerFeeRate,
+    takerFeeRate: takerFeeRate ?? base.execution.takerFeeRate,
+    orderDelayMs: orderDelayMs ?? base.execution.orderDelayMs,
+    ...(bookLiquidityFraction === undefined ? {} : { bookLiquidityFraction }),
+  };
+  const multiplier = sizeMultiplier === undefined ? undefined : arbDecimal(sizeMultiplier, "size multiplier");
+  const legs = multiplier === undefined ? base.basket.legs : base.basket.legs.map((leg) => {
+    const quantity = arbDecimal(leg.quantity, "leg quantity").times(multiplier);
+    if (quantity.decimalPlaces() > ARB_PRECISION.quantityDecimals) {
+      throw new ResearchError(`Scaled quantity for ${leg.clientOrderId} exceeds supported precision.`, 422);
+    }
+    return { ...leg, quantity: arbString(quantity) };
+  });
+  const spec = {
+    ...base,
+    specId: hashInput({ format: "newbeing-arbitrage-stress-v1", baseSpecId: base.specId, scenario }),
+    parentSpecId: base.specId,
+    stressScenario: scenario,
+    basket: { ...base.basket, legs },
+    execution,
+    fees: { ...base.fees, maker: execution.makerFeeRate, taker: execution.takerFeeRate },
+    latency: { ...base.latency, orderMs: execution.orderDelayMs },
+    createdAt: new Date(dependencies.now?.() ?? Date.now()).toISOString(),
+  };
+  const report = executeFrozenRun({ ...input, spec });
+  if (sizeMultiplier !== undefined && report.risk.breaches.some((breach) => breach.startsWith("QUOTE_ONLY_FILL:"))) {
+    throw new ResearchError("A capacity scenario requires recorded order-book sizes for every aggressive fill.", 422);
+  }
+  const result = stressResult(baseline, scenario, report, spec.createdAt);
+  result.createdAt = saveArbitrageStressRun(spec, report);
+  return result;
 }
 
 /** Rebuild engine state from a prefix and verify it equals the stored checkpoint.

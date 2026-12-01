@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ArbitrageEngine, type BasketLeg, type CapitalAllocation, type ExperimentSpec, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint } from "@newbeing/core";
 import {
-  closeDatabaseForTests, getRunCheckpoint, getRunReport, instrumentContentHash, listRuns,
-  getInstrumentSpecVersion, loadEventDataset, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
+  closeDatabaseForTests, getDatabase, getExperimentSpec, getRunCheckpoint, getRunReport, instrumentContentHash,
+  getInstrumentSpecVersion, listExperimentSpecs, listRuns, loadEventDataset, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
 } from "@newbeing/storage";
-import { arbitrageImplementationHash, freezeExperiment, recordedOpportunities, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
+import { arbitrageImplementationHash, freezeExperiment, getArbitrageStress, recordedOpportunities, runArbitrageStress, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
 
 const T0 = 1_760_000_000_000;
 const MINUTE = 60_000;
@@ -39,7 +39,7 @@ function eventsFor(spotKey: string, perpKey: string): MarketEvent[] {
   const base = (id: string, key: string, observedAt: number, payload: MarketEvent["payload"], sequence: number | null = null): MarketEvent => ({
     id, kind: payload.kind, instrumentKey: key, venue: key.startsWith("okx") ? "okx" : "binance",
     exchangeTime: observedAt, observedAt, timePrecisionMs: 1, sequence, collectorVersion: "collector/1.0.0",
-    provenance: "recorded-history", quality: "ok", payload,
+    provenance: "test-fixture", quality: "ok", payload,
   });
   return [
     base("s1", spotKey, T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
@@ -69,7 +69,7 @@ function draft(datasetId: string, spot: InstrumentSpecVersion, perp: InstrumentS
     execution: { id: "taker-queue", version: "1", orderDelayMs: 0, cancelDelayMs: 0, queueModel: "trade-through", depthShare: null, makerFeeRate: "0.0002", takerFeeRate: "0.0005", slippageRate: "0" },
     terminalPolicy: "leave-open",
     falsification: [{ code: "NO_EDGE", description: "net result must not exceed 5 USDT", metric: "netPnl", comparator: ">", threshold: "5" }],
-    evidence: { dataset: "recorded-history", instruments: "observed", funding: "observed", fx: "missing", depth: "observed" },
+    evidence: { dataset: "test-fixture", instruments: "observed", funding: "observed", fx: "missing", depth: "observed" },
     parentSpecId: null,
     sample: null,
   };
@@ -268,5 +268,80 @@ describe("frozen arbitrage experiment", () => {
     expect(recordedOpportunities(aligned.datasetId)[0]?.observedAt).toBe(T0 + 1_000);
     const unmatched = saveEventDataset([events[0]!, { ...events[1]!, observedAt: T0 + MINUTE, exchangeTime: T0 + MINUTE }]);
     expect(recordedOpportunities(unmatched.datasetId)).toEqual([]);
+  });
+});
+
+describe("arbitrage stress comparison", () => {
+  it("pairs fee and latency outcomes using the saved rule versions and reuses the child on retry", () => {
+    const { spec } = frozen();
+    const baseline = runFrozenExperiment(spec.specId);
+    const spot = getInstrumentSpecVersion("binance:BTCUSDT", 1)!;
+    // This corrected revision would change the quantity rules if resolved afresh.
+    saveInstrumentSpec({ ...spot, version: 2, minimumQuantity: "2" });
+
+    const fees = runArbitrageStress(spec.specId, { label: "Higher taker fee", takerFeeRate: "0.0015" }, { now: () => T0 + MINUTE });
+    expect(fees.outcome).toMatchObject({ netPnl: "0.749", currency: "USDT", reconciled: true });
+    expect(fees.netPnlDelta).toBe("-0.201");
+    const child = getExperimentSpec(fees.outcome.specId)!;
+    expect(child).toMatchObject({
+      datasetId: spec.datasetId, sample: spec.sample, instruments: spec.instruments, capital: spec.capital,
+      parentSpecId: spec.specId, execution: { takerFeeRate: "0.0015" },
+    });
+    expect(runFrozenExperiment(child.specId).outcomeId).toBe(fees.outcome.outcomeId);
+
+    const retried = runArbitrageStress(child.specId, { label: " Higher taker fee ", takerFeeRate: "0.001500" }, { now: () => T0 + 2 * MINUTE });
+    expect(retried).toEqual(fees);
+    const delayed = runArbitrageStress(spec.specId, { label: "Orders enter after funding", orderDelayMs: MINUTE + 1 }, { now: () => T0 + 3 * MINUTE });
+    expect(getRunReport(delayed.outcome.runId)?.pnl.funding).toBe("0");
+    expect(delayed.netPnlDelta).toBe("-0.0505");
+    expect(getArbitrageStress(child.specId)).toMatchObject({
+      baseline: { outcomeId: baseline.outcomeId, evidence: { provenance: ["test-fixture"] } },
+      scenarios: [delayed, fees],
+    });
+    expect(getRunReport(baseline.runId)).toEqual(baseline);
+  });
+
+  it("replays limited depth against scaled quantities and refuses off-lot sizes", () => {
+    const { spec } = frozen();
+    runFrozenExperiment(spec.specId);
+    const limited = runArbitrageStress(spec.specId, { label: "Double size at 20% depth", sizeMultiplier: "2", bookLiquidityFraction: "0.2" });
+    expect(limited.outcome.legs.map(({ requested, filled }) => [requested, filled])).toEqual([["2", "1"], ["200", "100"]]);
+    expect(limited.netPnlDelta).toBe("0");
+    expect(() => runArbitrageStress(spec.specId, { label: "Fractional lot", sizeMultiplier: "1.5" })).toThrow(/quantity step/);
+    expect(getArbitrageStress(spec.specId).scenarios).toEqual([limited]);
+  });
+
+  it("refuses to estimate capacity from unsized quotes even if depth arrives later", () => {
+    const { spec } = frozen();
+    const spot = getInstrumentSpecVersion(spec.basket.legs[0]!.instrumentKey, 1)!;
+    const perp = getInstrumentSpecVersion(spec.basket.legs[1]!.instrumentKey, 1)!;
+    const [first, second, ...remaining] = eventsFor(spot.key, perp.key);
+    const quote: MarketEvent = { ...first!, id: "unsized", kind: "quote", payload: { kind: "quote", bid: "100", ask: "100" } };
+    const laterBook = { ...first!, observedAt: T0 + 1, exchangeTime: T0 + 1 };
+    const dataset = saveEventDataset([quote, second!, laterBook, ...remaining]);
+    const baseline = freezeExperiment(draft(dataset.datasetId, spot, perp));
+    expect(runFrozenExperiment(baseline.specId).risk.breaches).toContain(`QUOTE_ONLY_FILL:${spot.key}`);
+    expect(() => runArbitrageStress(baseline.specId, { label: "Capacity", sizeMultiplier: "2" })).toThrow(/without quote-only baseline fills/);
+    expect(getArbitrageStress(baseline.specId).scenarios).toEqual([]);
+  });
+
+  it("keeps a missing PnL difference unavailable and rolls back a failed publication", () => {
+    const { spec } = frozen();
+    const spot = getInstrumentSpecVersion(spec.basket.legs[0]!.instrumentKey, 1)!;
+    const perp = getInstrumentSpecVersion(spec.basket.legs[1]!.instrumentKey, 1)!;
+    const dataset = saveEventDataset(eventsFor(spot.key, perp.key).filter((event) => event.payload.kind !== "mark"));
+    const baseline = freezeExperiment(draft(dataset.datasetId, spot, perp));
+    expect(runFrozenExperiment(baseline.specId).pnl.netPnl).toBeNull();
+    const scenario = { label: "Higher fee", takerFeeRate: "0.001" };
+    const sqlite = getDatabase().$client;
+    sqlite.exec("CREATE TRIGGER stop_stress_publication BEFORE INSERT ON arbitrage_runs BEGIN SELECT RAISE(ABORT, 'injected stress publication failure'); END");
+    expect(() => runArbitrageStress(baseline.specId, scenario)).toThrow(/injected stress publication failure/);
+    expect(listExperimentSpecs().filter((entry) => entry.parentSpecId === baseline.specId)).toEqual([]);
+    expect(getArbitrageStress(baseline.specId).scenarios).toEqual([]);
+    sqlite.exec("DROP TRIGGER stop_stress_publication");
+    const saved = runArbitrageStress(baseline.specId, scenario);
+    expect(saved.outcome.netPnl).toBeNull();
+    expect(saved.netPnlDelta).toBeNull();
+    expect(getArbitrageStress(baseline.specId).scenarios).toEqual([saved]);
   });
 });

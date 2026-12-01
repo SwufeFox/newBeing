@@ -200,6 +200,17 @@ export interface ExecutionModel {
   takerFeeRate: string;
   /** Slippage applied to aggressive fills, as a decimal fraction. */
   slippageRate: string;
+  /** Fraction of recorded book depth available to aggressive orders. Requires observed size. */
+  bookLiquidityFraction?: string;
+}
+
+export interface ArbitrageStressAssumptions {
+  label: string;
+  makerFeeRate?: string;
+  takerFeeRate?: string;
+  orderDelayMs?: number;
+  bookLiquidityFraction?: string;
+  sizeMultiplier?: string;
 }
 
 export interface BasketLeg {
@@ -254,6 +265,7 @@ export interface CapitalAllocation {
 export interface ExperimentSpec {
   specId: string;
   parentSpecId: string | null;
+  stressScenario?: ArbitrageStressAssumptions;
   hypothesis: string;
   datasetId: string;
   /** Instrument spec versions this experiment freezes; a leg may not point outside it. */
