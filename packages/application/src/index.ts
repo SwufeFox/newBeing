@@ -14,6 +14,7 @@ export * from "./train-holdout.js";
 export * from "./evaluations.js";
 export * from "./arbitrage.js";
 export * from "./capture.js";
+export * from "./arbitrage-data.js";
 
 export interface ResearchBacktestRequest {
   /** Venue to source candles from. Optional for backwards compatibility;

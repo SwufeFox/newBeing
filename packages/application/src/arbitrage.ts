@@ -1,18 +1,21 @@
-import { createHash, randomUUID, type Hash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { Decimal } from "decimal.js";
 import { z } from "zod";
 import {
   ARB_PRECISION, ArbitrageEngine, arbDecimal, arbitrageNetPnlDelta, arbPositive, arbString, assertNoFixtureSubstitution, canonicalJson,
   type ArbitrageStressAssumptions, type BasketLeg, type BasketPolicy, type CapitalAllocation, type EngineInput,
   type EventDatasetManifest, type ExecutionModel, type ExperimentSpec, type FalsificationCondition, type InstrumentSpecVersion,
-  type MarketEvent, type Provenance, type RunCheckpoint, type RunReport, type TerminalPolicy,
+  type FillRecord, type MarketEvent, type Provenance, type RunCheckpoint, type RunReport, type TerminalPolicy,
 } from "@newbeing/core";
 import {
+  ArbitrageParentSpecNotFoundError, InvalidArbitrageStressCursorError,
+  getArbitrageRunFills as readRunFills,
   getExperimentSpec as readExperimentSpec, getInstrumentSpec, getInstrumentSpecByHash,
   getRunCheckpoint as readRunCheckpoint, getRunReport as readRunReport, instrumentContentHash,
   listArbitrageStressRuns, listEventDatasets as readEventDatasets, listExperimentSpecs as readExperimentSpecs,
   listInstrumentSpecs as readInstrumentSpecs, listRuns as readRuns, loadEventDataset as readEventDataset,
-  saveArbitrageStressRun, saveExperimentSpec, saveRunCheckpoint, saveRunReport,
+  publishFrozenExperimentSpec, saveArbitrageStressRun, saveRunCheckpoint, saveRunReport,
+  type ArbitrageStressRunPage, type LoadedEventDataset,
 } from "@newbeing/storage";
 import { arbitrageImplementationHash, hashInput } from "./implementation.js";
 import { assertResearchAvailable, ResearchError } from "./research-inputs.js";
@@ -50,6 +53,11 @@ export interface ArbitrageStressOutcome extends Pick<RunReport, "runId" | "specI
   maxUnhedgedExposure: string;
   nakedTimeMs: number;
   breachCount: number;
+  executionSummary: {
+    fillState: "no-fills" | "partial" | "filled";
+    legs: readonly Pick<RunReport["legs"][number], "clientOrderId" | "instrumentKey" | "filled" | "requested">[];
+    residualExposure: RunReport["residualExposure"];
+  };
 }
 
 export interface ArbitrageStressResult {
@@ -65,12 +73,18 @@ export interface ArbitrageStressComparison {
   execution: Pick<ExecutionModel, "makerFeeRate" | "takerFeeRate" | "orderDelayMs" | "bookLiquidityFraction">;
   baseline: ArbitrageStressOutcome;
   scenarios: ArbitrageStressResult[];
+  selectedScenario: ArbitrageStressResult | null;
+  nextCursor: string | null;
 }
 
 export * from "./implementation.js";
 
 export function assertArbitrageAvailable(): void {
-  assertResearchAvailable("Arbitrage research is disabled while Replay is active, to avoid exposing future-derived results.");
+  assertResearchAvailable("Arbitrage research is disabled while Replay is active, to avoid exposing future-derived results.", {
+    code: "ARBITRAGE_REPLAY_BLOCKED",
+    nextAction: "Leave Replay before accessing arbitrage research.",
+    retryable: true,
+  });
 }
 
 function requireUsableDataset(manifest: EventDatasetManifest, source?: Provenance): void {
@@ -93,35 +107,26 @@ function requireUsableDataset(manifest: EventDatasetManifest, source?: Provenanc
  */
 export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: () => number } = {}): ExperimentSpec {
   assertArbitrageAvailable();
-  const now = dependencies.now?.() ?? Date.now();
-  const { manifest } = readEventDataset(draft.datasetId);
+  const dataset = readEventDataset(draft.datasetId);
+  const { manifest } = dataset;
   requireUsableDataset(manifest, draft.evidence.dataset);
   const sample = draft.sample ?? manifest.range;
-  if (sample.endAt <= sample.startAt) throw new ResearchError("Experiment sample range is empty.", 422);
+  if (!Number.isSafeInteger(sample.startAt) || !Number.isSafeInteger(sample.endAt) || sample.endAt <= sample.startAt) {
+    throw new ResearchError("Experiment sample requires an increasing range of integer timestamps.", 422, {
+      code: "ARBITRAGE_SAMPLE_INVALID", nextAction: "Choose an inclusive sample window within the dataset's recorded range.",
+    });
+  }
   if (sample.startAt < manifest.range.startAt || sample.endAt > manifest.range.endAt) {
     throw new ResearchError("Experiment sample extends beyond the frozen dataset; future events cannot be included.", 422);
   }
+  const events = eventsInSample(dataset, sample);
   if (draft.instrumentKeys.length === 0) throw new ResearchError("An experiment must reference at least one instrument spec.", 422);
   const instruments = draft.instrumentKeys.map((key): { key: string; contentHash: string; spec: InstrumentSpecVersion } => {
     const spec = getInstrumentSpec(key, sample.startAt);
     if (!spec) throw new ResearchError(`Instrument spec ${key} is unavailable at the start of the experiment sample.`, 422);
     return { key, contentHash: instrumentContentHash(spec), spec };
   });
-  const declared = new Map(instruments.map((entry) => [entry.key, entry.spec]));
-  for (const leg of draft.legs) {
-    const instrument = declared.get(leg.instrumentKey);
-    if (!instrument) throw new ResearchError(`Leg ${leg.clientOrderId} references ${leg.instrumentKey}, which the experiment did not declare.`, 422);
-    const allocation = draft.capital.find((entry) => entry.account === leg.account);
-    if (!allocation) throw new ResearchError(`Leg ${leg.clientOrderId} trades in ${leg.account}, which declares no capital.`, 422);
-    if (allocation.currency !== instrument.settlementCurrency) {
-      throw new ResearchError(`Account ${leg.account} holds ${allocation.currency} but ${instrument.key} settles in ${instrument.settlementCurrency}; no FX is assumed.`, 422);
-    }
-    if (instrument.venue !== allocation.venue) throw new ResearchError(`Account ${leg.account} is at ${allocation.venue} but ${instrument.key} trades at ${instrument.venue}.`, 422);
-  }
-  const currencies = new Set(draft.capital.map((allocation) => allocation.currency));
-  if (currencies.size > 1 && draft.evidence.fx !== "observed") {
-    throw new ResearchError("Capital in multiple currencies needs an observed FX input; one PnL currency cannot be assumed.", 422);
-  }
+  const instrumentRefs = instruments.map(({ key, contentHash }) => ({ key, contentHash }));
   if (draft.evidence.funding === "assumed") {
     throw new ResearchError("Assumed funding cannot be frozen as an experiment input; use recorded settlements or an explicit none scenario.", 422);
   }
@@ -129,13 +134,13 @@ export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: (
     throw new ResearchError("A queue model needs recorded depth; without it only quote-quality research is possible.", 422);
   }
   const { hash, components } = arbitrageImplementationHash();
-  const base: Omit<ExperimentSpec, "specId"> = {
+  const base = {
     parentSpecId: draft.parentSpecId,
     hypothesis: draft.hypothesis,
     datasetId: draft.datasetId,
-    instruments: instruments.map(({ key, contentHash }) => ({ key, contentHash })),
-    instrumentSpecs: instruments.map(({ key, contentHash }) => ({ key, contentHash })),
-    basket: { id: randomUUID(), hypothesis: draft.hypothesis, legs: draft.legs.map((leg) => ({ ...leg })), policy: draft.policy },
+    instruments: instrumentRefs,
+    instrumentSpecs: instrumentRefs,
+    basket: { hypothesis: draft.hypothesis, legs: draft.legs.map((leg) => ({ ...leg })), policy: draft.policy },
     execution: draft.execution,
     fees: { maker: draft.execution.makerFeeRate, taker: draft.execution.takerFeeRate, fundingScenario: draft.evidence.funding === "missing" ? "none" : "recorded" },
     latency: { orderMs: draft.execution.orderDelayMs, cancelMs: draft.execution.cancelDelayMs },
@@ -145,17 +150,34 @@ export function freezeExperiment(draft: ExperimentDraft, dependencies: { now?: (
     falsification: draft.falsification,
     evidence: draft.evidence,
     implementation: { format: 2, hash, components },
-    createdAt: new Date(now).toISOString(),
+  } satisfies Omit<ExperimentSpec, "specId" | "createdAt" | "basket"> & { basket: Omit<ExperimentSpec["basket"], "id"> };
+  const specId = hashInput({ format: "newbeing-arbitrage-experiment-v2", ...base });
+  const spec: ExperimentSpec = {
+    ...base,
+    specId,
+    basket: { ...base.basket, id: specId },
+    createdAt: new Date(dependencies.now?.() ?? Date.now()).toISOString(),
   };
-  const spec: ExperimentSpec = { ...base, specId: hashInput({ format: "newbeing-arbitrage-experiment-v1", ...base }) };
-  saveExperimentSpec(spec);
-  return spec;
+  new ArbitrageEngine({ spec, instruments: Object.fromEntries(instruments.map(({ key, spec }) => [key, spec])), events, manifest });
+  try {
+    const createdAt = publishFrozenExperimentSpec(spec);
+    return { ...spec, createdAt };
+  } catch (error) {
+    if (error instanceof ArbitrageParentSpecNotFoundError) {
+      throw new ResearchError("Parent experiment spec not found.", 404, {
+        code: "ARBITRAGE_PARENT_NOT_FOUND", nextAction: "Choose an existing parent spec or omit the parent.",
+      });
+    }
+    throw error;
+  }
 }
 
 /** Load a frozen spec and verify the implementation it recorded still exists here. */
 export function loadFrozenSpec(specId: string): ExperimentSpec {
   const spec = getExperimentSpec(specId);
-  if (!spec) throw new ResearchError("Experiment spec not found.", 404);
+  if (!spec) throw new ResearchError("Experiment spec not found.", 404, {
+    code: "ARBITRAGE_SPEC_NOT_FOUND", nextAction: "Read the experiment list and use a saved spec ID.",
+  });
   assertFrozenImplementation(spec);
   return spec;
 }
@@ -192,6 +214,17 @@ export interface RunOptions {
   onCheckpoint?: (checkpoint: RunCheckpoint) => void;
 }
 
+export class ArbitrageRunPausedError extends ResearchError {
+  constructor(readonly checkpoint: RunCheckpoint, readonly appliedEvents: number) {
+    super(`Event budget reached after ${appliedEvents} events; the run is checkpointed and can resume.`, 409, {
+      code: "ARBITRAGE_EVENT_BUDGET_REACHED",
+      nextAction: "Resume the run from its saved checkpoint.",
+      retryable: true,
+    });
+    this.name = "ArbitrageRunPausedError";
+  }
+}
+
 /**
  * Execute a frozen spec against its frozen dataset.
  *
@@ -200,7 +233,18 @@ export interface RunOptions {
  * checkpoint differs, so a crash cannot double-apply a fill, fee or settlement.
  */
 export function runFrozenExperiment(specId: string, options: RunOptions = {}): RunReport {
-  const report = executeFrozenRun(readFrozenRunInput(loadFrozenSpec(specId)), options);
+  const checkpoint = options.resume ? getRunCheckpoint(specId) : undefined;
+  if ((options.resume && checkpoint === undefined) || options.stopAfterEvents !== undefined) {
+    const saved = getRunReport(specId);
+    if (saved) return saved;
+  }
+  const spec = loadFrozenSpec(specId);
+  if (options.resume && checkpoint === undefined) {
+    throw new ResearchError("No resumable checkpoint exists for this experiment.", 404, {
+      code: "ARBITRAGE_CHECKPOINT_NOT_FOUND", nextAction: "Start a run from the frozen spec.",
+    });
+  }
+  const { report, fills } = executeFrozenRun(readFrozenRunInput(spec), options, checkpoint);
   const existing = readRunReport(report.runId);
   if (existing && existing.outcomeId !== report.outcomeId) {
     throw new ResearchError("Replaying the frozen experiment produced a different outcome; the implementation or inputs changed.", 409, {
@@ -208,7 +252,7 @@ export function runFrozenExperiment(specId: string, options: RunOptions = {}): R
       nextAction: "Compare the saved report with this run and publish a new spec instead of overwriting the recorded result.",
     });
   }
-  saveRunReport(report);
+  saveRunReport(report, fills);
   return report;
 }
 
@@ -216,12 +260,20 @@ function readFrozenRunInput(spec: ExperimentSpec): EngineInput {
   const instruments = loadBoundInstruments(spec);
   const dataset = readEventDataset(spec.datasetId);
   requireUsableDataset(dataset.manifest, spec.evidence.dataset);
-  const events = dataset.events.filter((event) => event.observedAt >= spec.sample.startAt && event.observedAt <= spec.sample.endAt);
-  if (events.length === 0) throw new ResearchError("The frozen dataset has no events inside the experiment sample.", 422);
-  return { spec, instruments, events, manifest: dataset.manifest };
+  return { spec, instruments, events: eventsInSample(dataset, spec.sample), manifest: dataset.manifest };
 }
 
-function executeFrozenRun(input: EngineInput, options: RunOptions = {}): RunReport {
+function eventsInSample(dataset: LoadedEventDataset, sample: ExperimentSpec["sample"]): readonly MarketEvent[] {
+  const { range } = dataset.manifest;
+  if (sample.startAt === range.startAt && sample.endAt === range.endAt) return dataset.events;
+  const events = dataset.events.filter((event) => event.observedAt >= sample.startAt && event.observedAt <= sample.endAt);
+  if (events.length === 0) throw new ResearchError("The frozen dataset has no events inside the experiment sample.", 422, {
+    code: "ARBITRAGE_SAMPLE_EMPTY", nextAction: "Choose a sample that covers recorded events.",
+  });
+  return events;
+}
+
+function executeFrozenRun(input: EngineInput, options: RunOptions = {}, resumeFrom?: RunCheckpoint): { report: RunReport; fills: readonly FillRecord[] } {
   const { spec, events } = input;
   const engine = new ArbitrageEngine(input);
   engine.submitBasket(spec.sample.startAt);
@@ -238,12 +290,7 @@ function executeFrozenRun(input: EngineInput, options: RunOptions = {}): RunRepo
     return engine.checkpoint({ count: hashedFills, sha256: hash.copy().digest("hex") });
   }
 
-  let startIndex = 0;
-  if (options.resume) {
-    const checkpoint = getRunCheckpoint(spec.specId);
-    if (!checkpoint) throw new ResearchError("No resumable checkpoint exists for this experiment.", 404);
-    startIndex = replayToCheckpoint(engine, events, checkpoint, compactCheckpoint);
-  }
+  const startIndex = resumeFrom === undefined ? 0 : replayToCheckpoint(engine, events, resumeFrom, compactCheckpoint);
 
   let applied = 0;
   for (let index = startIndex; index < events.length; index++) {
@@ -253,14 +300,9 @@ function executeFrozenRun(input: EngineInput, options: RunOptions = {}): RunRepo
     const stopping = options.stopAfterEvents !== undefined && applied >= options.stopAfterEvents;
     if (stopping || (options.checkpointEvery !== undefined && applied % options.checkpointEvery === 0)) {
       const checkpoint = compactCheckpoint();
-      saveRunCheckpoint(checkpoint);
+      saveRunCheckpoint(checkpoint, stopping ? "paused" : "running");
       options.onCheckpoint?.(checkpoint);
-    }
-    if (stopping) {
-      throw new ResearchError(`Event budget reached after ${applied} events; the run is checkpointed and can resume.`, 409, {
-        code: "ARBITRAGE_EVENT_BUDGET_REACHED",
-        nextAction: "Resume the run, or raise the event budget for this spec.",
-      });
+      if (stopping) throw new ArbitrageRunPausedError(checkpoint, applied);
     }
   }
 
@@ -268,10 +310,10 @@ function executeFrozenRun(input: EngineInput, options: RunOptions = {}): RunRepo
   // The core supplies canonical identity material. Persist its digest so a run list
   // does not have to carry a second copy of each report inside the ID.
   report.outcomeId = `sha256:${createHash("sha256").update(report.outcomeId, "utf8").digest("hex")}`;
-  return report;
+  return { report, fills: engine.state.fills };
 }
 
-function stressBaseline(specId: string): { spec: ExperimentSpec; report: RunReport } {
+function stressBaseline(specId: string): { spec: ExperimentSpec; report: RunReport; selected: ExperimentSpec } {
   assertArbitrageAvailable();
   const selected = readExperimentSpec(specId);
   if (!selected) throw new ResearchError("Experiment spec not found.", 404);
@@ -280,7 +322,7 @@ function stressBaseline(specId: string): { spec: ExperimentSpec; report: RunRepo
   if (!spec || spec.stressScenario !== undefined) throw new ResearchError("Stress baseline not found.", 404);
   const report = readRunReport(spec.specId);
   if (!report) throw new ResearchError("Run the frozen baseline before starting a stress test.", 409);
-  return { spec, report };
+  return { spec, report, selected };
 }
 
 function stressOutcome(report: RunReport): ArbitrageStressOutcome {
@@ -289,6 +331,11 @@ function stressOutcome(report: RunReport): ArbitrageStressOutcome {
     runId, specId, outcomeId, status, legs, residualExposure, evidence,
     netPnl: pnl.netPnl, currency: pnl.currency, reconciled: pnl.reconciled,
     maxUnhedgedExposure: risk.maxUnhedgedExposure, nakedTimeMs: risk.nakedTimeMs, breachCount: risk.breaches.length,
+    executionSummary: {
+      fillState: legs.every((leg) => leg.filled === "0") ? "no-fills" : legs.every((leg) => leg.filled === leg.requested) ? "filled" : "partial",
+      legs: legs.map(({ clientOrderId, instrumentKey, filled, requested }) => ({ clientOrderId, instrumentKey, filled, requested })),
+      residualExposure,
+    },
   };
 }
 
@@ -297,13 +344,31 @@ function stressResult(baseline: RunReport, scenario: ArbitrageStressAssumptions,
 }
 
 /** Historical comparisons can be read after a build change. */
-export function getArbitrageStress(specId: string): ArbitrageStressComparison {
-  const { spec, report } = stressBaseline(specId);
+export function getArbitrageStress(specId: string, options?: { cursor?: string; limit?: number }): ArbitrageStressComparison {
+  const { spec, report, selected } = stressBaseline(specId);
+  let page: ArbitrageStressRunPage;
+  try {
+    page = listArbitrageStressRuns(spec.specId, options);
+  } catch (error) {
+    if (error instanceof InvalidArbitrageStressCursorError) {
+      throw new ResearchError("Stress cursor does not belong to this baseline.", 422, {
+        code: "ARBITRAGE_STRESS_CURSOR_INVALID", nextAction: "Use the nextCursor returned by a page for this baseline.",
+      });
+    }
+    throw error;
+  }
+  const scenarios = page.items.map((entry) => stressResult(report, entry.scenario, entry.report, entry.createdAt));
+  let selectedScenario = scenarios.find((entry) => entry.outcome.specId === selected.specId) ?? null;
+  if (selected.stressScenario !== undefined && selectedScenario === null) {
+    const saved = readRunReport(selected.specId);
+    if (!saved) throw new ResearchError("Stress scenario report not found.", 404);
+    selectedScenario = stressResult(report, selected.stressScenario, saved, selected.createdAt);
+  }
   const { makerFeeRate, takerFeeRate, orderDelayMs, bookLiquidityFraction } = spec.execution;
   return {
     datasetId: spec.datasetId, sample: spec.sample, baseline: stressOutcome(report),
     execution: { makerFeeRate, takerFeeRate, orderDelayMs, ...(bookLiquidityFraction === undefined ? {} : { bookLiquidityFraction }) },
-    scenarios: listArbitrageStressRuns(spec.specId).map((entry) => stressResult(report, entry.scenario, entry.report, entry.createdAt)),
+    scenarios, selectedScenario, nextCursor: page.nextCursor,
   };
 }
 
@@ -389,12 +454,12 @@ export function runArbitrageStress(specId: string, assumptions: z.input<typeof a
     latency: { ...base.latency, orderMs: execution.orderDelayMs },
     createdAt: new Date(dependencies.now?.() ?? Date.now()).toISOString(),
   };
-  const report = executeFrozenRun({ ...input, spec });
+  const { report, fills } = executeFrozenRun({ ...input, spec });
   if (sizeMultiplier !== undefined && report.risk.breaches.some((breach) => breach.startsWith("QUOTE_ONLY_FILL:"))) {
     throw new ResearchError("A capacity scenario requires recorded order-book sizes for every aggressive fill.", 422);
   }
   const result = stressResult(baseline, scenario, report, spec.createdAt);
-  result.createdAt = saveArbitrageStressRun(spec, report);
+  result.createdAt = saveArbitrageStressRun(spec, report, fills);
   return result;
 }
 
@@ -536,4 +601,5 @@ export const getExperimentSpec = guardedArbitrageRead(readExperimentSpec);
 export const listRuns = guardedArbitrageRead(readRuns);
 export const getRunReport = guardedArbitrageRead(readRunReport);
 export const getRunCheckpoint = guardedArbitrageRead(readRunCheckpoint);
+export const getArbitrageRunFills = guardedArbitrageRead(readRunFills);
 export { canonicalJson };

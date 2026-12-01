@@ -27,7 +27,7 @@ async function importDataset(request: APIRequestContext, events: MarketEvent[]):
   return (await response.json() as { manifest: { datasetId: string } }).manifest.datasetId;
 }
 
-async function seed(request: APIRequestContext): Promise<string> {
+async function seed(request: APIRequestContext): Promise<{ specId: string; datasetId: string }> {
   const rule = (key: string, productId: string, venue: "binance" | "okx", extra: Record<string, unknown>) => ({
     key, venue, productId, version: 1, underlying: "BTC", quoteCurrency: "USDT", settlementCurrency: "USDT",
     marginCurrency: null, quantityUnit: "contract", contractMultiplier: "1", quantityStep: "1", priceTick: "0.1",
@@ -52,14 +52,16 @@ async function seed(request: APIRequestContext): Promise<string> {
   const specId = await freezeExperiment(request, datasetId);
   const runResponse = await request.post("/api/arbitrage/runs", { data: { specId }, headers: json });
   expect(runResponse.status(), await runResponse.text()).toBe(201);
-  return specId;
+  return { specId, datasetId };
 }
 
-async function freezeExperiment(request: APIRequestContext, datasetId: string): Promise<string> {
+async function freezeExperiment(request: APIRequestContext, datasetId: string,
+  hypothesis = "E2E: recorded perpetual premium over spot exceeds the round-trip cost.",
+): Promise<string> {
   const frozen = await request.post("/api/arbitrage/experiments", {
     headers: json,
     data: {
-      hypothesis: "E2E: recorded perpetual premium over spot exceeds the round-trip cost.",
+      hypothesis,
       datasetId,
       instrumentKeys: [SPOT_KEY, PERP_KEY],
       legs: [
@@ -85,7 +87,8 @@ async function freezeExperiment(request: APIRequestContext, datasetId: string): 
 
 test.describe("Arbitrage Lab", () => {
   test("loads spreads and run evidence on demand, including after refresh", async ({ page, request }) => {
-    const specId = await seed(request);
+    const { specId, datasetId: initialDataset } = await seed(request);
+    const unstarted = await freezeExperiment(request, initialDataset, "E2E: paused research has not been started yet.");
     let reportReads = 0;
     const opportunityReads: Array<string | null> = [];
     page.on("request", (request) => {
@@ -123,11 +126,15 @@ test.describe("Arbitrage Lab", () => {
     await expect(evidence).toHaveAttribute("aria-selected", "true");
     await expect(evidencePanel.getByRole("status")).toContainText("Reconciled");
     await expect(evidencePanel.getByText("EDGE_BELOW_COST")).toBeVisible();
+    await expect(evidencePanel.getByText("Peak gross exposure")).toBeVisible();
+    await expect(evidencePanel.getByText("Peak potential exposure")).toBeVisible();
+    await expect(evidencePanel.getByText("Funding not recorded")).toBeVisible();
     await expect(evidencePanel.getByText(/Not modelled/).first()).toBeVisible();
     expect(reportReads).toBe(1);
 
     await experiments.click();
-    const resume = experiment.getByRole("button", { name: "Resume interrupted run" });
+    const resume = experimentsPanel.getByRole("listitem").filter({ hasText: unstarted.slice(0, 20) })
+      .getByRole("button", { name: "Resume interrupted run" });
     await resume.click();
     const runError = page.getByRole("alert").filter({ hasText: "No resumable checkpoint exists for this experiment." });
     await expect(runError).toBeVisible();
@@ -195,7 +202,7 @@ test.describe("Arbitrage Lab", () => {
   });
 
   test("compares recorded-depth stress with the frozen baseline and restores history", async ({ page, request }) => {
-    const specId = await seed(request);
+    const { specId } = await seed(request);
     const endpoint = "/api/arbitrage/stress";
     const missingSpec = await request.get(endpoint);
     expect(missingSpec.status()).toBe(400);
@@ -207,6 +214,8 @@ test.describe("Arbitrage Lab", () => {
     });
 
     await page.goto("/arbitrage", { waitUntil: "domcontentloaded" });
+    const ruleCell = page.getByRole("cell", { name: SPOT_KEY, exact: true });
+    await expect(ruleCell).toBeVisible({ timeout: 20_000 });
     const evidence = page.getByRole("tab", { name: "Evidence" });
     const experiments = page.getByRole("tab", { name: "Experiments" });
     await experiments.click();
@@ -270,6 +279,7 @@ test.describe("Arbitrage Lab", () => {
     const { comparison } = await response.json() as { comparison: ArbitrageStressComparison };
     expect(comparison.baseline.specId).toBe(specId);
     expect(comparison.scenarios).toContainEqual(result);
+    expect(comparison.selectedScenario).toEqual(result);
     const baselinePerp = comparison.baseline.legs.find((leg) => leg.instrumentKey === PERP_KEY)!;
     expect(Number(baselinePerp.filled)).toBeGreaterThan(0);
     expect(baselinePerp.requested).toBe("100");
@@ -281,6 +291,9 @@ test.describe("Arbitrage Lab", () => {
     await expect(scenario).toHaveCount(1);
     await expect(baseline.locator("summary")).toContainText("2 of 2 legs fully filled");
     await expect(scenario.locator("summary")).toContainText("No fills");
+    await expect(baseline.locator("summary")).toContainText("perp 100/100");
+    await expect(scenario.locator("summary")).toContainText("perp 0/100");
+    await expect(scenario.locator("summary")).toContainText(/Residual exposure\s*Flat/);
     await baseline.locator("summary").click();
     await scenario.locator("summary").click();
     const baselineLeg = baseline.getByRole("listitem").filter({ hasText: PERP_KEY });
@@ -301,6 +314,7 @@ test.describe("Arbitrage Lab", () => {
 
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(ruleCell).toBeVisible({ timeout: 20_000 });
     await experiments.click();
     const savedExperiment = page.getByRole("tabpanel", { name: "Experiments" }).getByRole("listitem")
       .filter({ hasText: result.outcome.specId.slice(0, 20) });

@@ -143,6 +143,10 @@ export function ArbitrageStress({ specId, refreshToken }: { specId: string; refr
   const baselineValues = comparison === null ? null : {
     ...comparison.execution, bookLiquidityFraction: comparison.execution.bookLiquidityFraction ?? copy.recordedSnapshots, sizeMultiplier: "1",
   };
+  const scenarios = comparison?.scenarios ?? [];
+  const selected = comparison?.selectedScenario;
+  const visibleScenarios = selected && !scenarios.some(({ outcome }) => outcome.specId === selected.outcome.specId)
+    ? [selected, ...scenarios] : scenarios;
 
   return (
     <details className="arbitrage-lab-card arbitrage-stress" onToggle={(event) => {
@@ -193,7 +197,7 @@ export function ArbitrageStress({ specId, refreshToken }: { specId: string; refr
           <section className="arbitrage-stress-comparison" aria-labelledby={`${formId}-outcomes`}>
             <h3 id={`${formId}-outcomes`}>{copy.outcomes}</h3>
             <StressOutcome copy={copy} label={copy.baseline} outcome={comparison.baseline} assumptions={baselineValues} />
-            {comparison.scenarios.map(({ scenario, outcome, netPnlDelta }) => (
+            {visibleScenarios.map(({ scenario, outcome, netPnlDelta }) => (
               <StressOutcome key={outcome.outcomeId} copy={copy} label={scenario.label} outcome={outcome} delta={netPnlDelta}
                 assumptions={{ ...baselineValues, ...scenario }} />
             ))}
@@ -212,15 +216,21 @@ function StressOutcome({ copy, label, outcome, assumptions, delta }: {
   copy: StressCopy; label: string; outcome: ArbitrageStressOutcome; assumptions: Record<Field, string | number>; delta?: string | null;
 }): React.JSX.Element {
   const suffix = outcome.currency === null ? "" : ` ${outcome.currency}`;
-  const residual = Object.entries(outcome.residualExposure).filter(([, amount]) => Number(amount) !== 0);
-  const filledLegs = outcome.legs.filter((leg) => leg.status === "filled").length;
-  const fillSummary = outcome.legs.every((leg) => leg.filled === "0")
-    ? copy.noFills : copy.completedLegs(filledLegs, outcome.legs.length);
+  const { fillState, legs, residualExposure } = outcome.executionSummary;
+  const residual = Object.entries(residualExposure).filter(([, amount]) => Number(amount) !== 0);
+  const filledLegs = legs.filter(({ filled, requested }) => filled === requested).length;
+  const fillSummary = fillState === "no-fills" ? copy.noFills : copy.completedLegs(filledLegs, legs.length);
   return (
     <details className="arbitrage-stress-outcome">
       <summary><span className="arbitrage-stress-row">
-        <span className="arbitrage-stress-label"><strong>{label}</strong><small className="arbitrage-lab-note">{fillSummary}</small></span>
+        <span className="arbitrage-stress-label">
+          <strong>{label}</strong>
+          <small className="arbitrage-lab-note">{fillSummary}</small>
+          <small className="arbitrage-lab-note mono">{legs.map((leg) => `${leg.clientOrderId} ${leg.filled}/${leg.requested}`).join(" · ")}</small>
+        </span>
         <span className="arbitrage-stress-metric"><small>{copy.net}</small>{outcome.netPnl === null ? copy.missing : `${outcome.netPnl}${suffix}`}</span>
+        <span className="arbitrage-stress-metric"><small>{copy.residual}</small>{residual.length === 0
+          ? copy.flat : residual.map(([asset, amount]) => `${formatSignedAmount(amount)} ${asset}`).join(" · ")}</span>
         {delta !== undefined && <span className="arbitrage-stress-metric"><small>{copy.delta}</small>{delta === null ? copy.missing : `${formatSignedAmount(delta)}${suffix}`}</span>}
       </span></summary>
       <div className="arbitrage-stress-detail">
@@ -233,7 +243,6 @@ function StressOutcome({ copy, label, outcome, assumptions, delta }: {
           <div><dt>{copy.naked}</dt><dd className="mono">{outcome.nakedTimeMs} ms</dd></div>
           <div><dt>{copy.maxUnhedged}</dt><dd className="mono">{outcome.maxUnhedgedExposure}</dd></div>
           <div><dt>{copy.breaches}</dt><dd className="mono">{outcome.breachCount}</dd></div>
-          <div><dt>{copy.residual}</dt><dd className="mono">{residual.length === 0 ? copy.flat : residual.map(([asset, amount]) => `${formatSignedAmount(amount)} ${asset}`).join(" · ")}</dd></div>
           <div><dt>{copy.evidence}</dt><dd>{copy.evidenceStates[outcome.evidence.state]}</dd></div>
           <div><dt>{copy.provenance}</dt><dd className="mono">{outcome.evidence.provenance.join(", ") || copy.missing}</dd></div>
           {outcome.evidence.unavailable.length > 0 && <div><dt>{copy.gaps}</dt><dd>{outcome.evidence.unavailable.join(", ")}</dd></div>}

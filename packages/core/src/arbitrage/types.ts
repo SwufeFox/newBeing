@@ -230,7 +230,7 @@ export interface BasketLeg {
 export interface BasketPolicy {
   maxUnhedgedExposure: string;
   maxNakedTimeMs: number;
-  /** Unconfirmed orders count toward exposure at their full remaining size. */
+  /** Include the worst possible fills of working orders in the exposure limit. */
   countPendingExposure: boolean;
   failurePolicy: "complete-missing" | "unwind-unhedged" | "hold-and-flag";
   remediationPriceLimit: string | null;
@@ -331,11 +331,19 @@ export interface RunReport {
     maxUnhedgedExposure: string;
     nakedTimeMs: number;
     breaches: readonly string[];
+    /** Peaks and actual unhedged duration in the base units of each underlying. */
+    exposureByUnderlying?: Readonly<Record<string, {
+      maxGrossExposure: string;
+      maxUnhedgedExposure: string;
+      maxPotentialExposure: string;
+      nakedTimeMs: number;
+    }>>;
   };
   costs: { fees: string; slippage: string; funding: string; borrow: string };
   evidence: {
     provenance: readonly Provenance[];
     state: EvidenceState;
+    funding?: EvidenceState | "not-applicable";
     unavailable: readonly string[];
   };
   falsification: readonly FalsificationResult[];

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  ArbitrageEngine, balancedQuantities, inspectEvents, planBalancedLegs, visiblePrefix,
+  ArbitrageEngine, ArbitrageValidationError, balancedQuantities, inspectEvents, planBalancedLegs, visiblePrefix,
   type BasketLeg, type CapitalAllocation, type ExecutionModel, type ExperimentSpec,
   type InstrumentSpecVersion, type MarketEvent, type MarketEventPayload, type RunReport,
   arbDecimal, arbString, reconcilePnl,
@@ -132,7 +132,7 @@ describe("multi-leg execution", () => {
     ];
   }
 
-  it("keeps one leg's fill when the other is rejected and reports the residue", () => {
+  it("keeps both leg fills when a partially filled order is cancelled and reports the residue", () => {
     const spec = specFor(legs, capital, {
       terminalPolicy: "leave-open",
       basket: {
@@ -149,7 +149,7 @@ describe("multi-leg execution", () => {
     ];
     const engine = ArbitrageEngine.replay({ spec, instruments: { [long.key]: long, [short.key]: short }, events: partialThenReject }, partialThenReject);
     engine.requestCancel("sell-perp", T0 + 1_000);
-    engine.state.orders.find((order) => order.clientOrderId === "sell-perp")!.status = "rejected";
+    engine.apply(event("cancel", short.key, T0 + 2_000, { kind: "halt", reason: "cancellation effective" }, { venue: "okx" }));
     const report = engine.finish(T0 + 2_000);
     const spot = report.legs.find((leg) => leg.clientOrderId === "buy-spot")!;
     const perp = report.legs.find((leg) => leg.clientOrderId === "sell-perp")!;
@@ -184,17 +184,17 @@ describe("multi-leg execution", () => {
     // is recorded as a late report rather than being discarded.
     expect(maker.status).toBe("filled");
     expect(maker.lateReports).toBeGreaterThan(0);
-    expect(engine.state.fills.filter((fill) => fill.clientOrderId === "maker")).toHaveLength(1);
+    expect(engine.state.fills.filter((fill) => fill.clientOrderId === "maker")).toMatchObject([{ price: "98", reason: "trade", sourceEventId: "trade2" }]);
     const hedge = engine.state.orders.find((order) => order.clientOrderId === "hedge")!;
     expect(hedge.status).toBe("filled");
   });
 
-  it("advances naked time on unchanged exposure and removes pending exposure when cancellations take effect", () => {
+  it.each([true, false])("uses working orders only for potential exposure (limit enabled: %s)", (countPending) => {
     const rule = instrument({ key: "binance:PENDING", venue: "binance", productId: "PENDING" });
     const spec = specFor([marketLeg("first", rule.key, "buy", "1"), marketLeg("second", rule.key, "sell", "2")], fundedCash, {
       execution: { ...execution, cancelDelayMs: 2 }, terminalPolicy: "leave-open",
     });
-    spec.basket.policy.countPendingExposure = true;
+    spec.basket.policy.countPendingExposure = countPending;
     spec.basket.policy.maxUnhedgedExposure = "1";
     spec.basket.policy.maxNakedTimeMs = 1;
     const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [] });
@@ -203,18 +203,54 @@ describe("multi-leg execution", () => {
     const mark = (offset: number) => event(`mark-${offset}`, rule.key, T0 + offset, { kind: "mark", price: "100" });
 
     engine.apply(mark(2));
-    expect(engine.report(T0 + 2).risk).toEqual({
-      maxUnhedgedExposure: "3", nakedTimeMs: 2, breaches: ["EXPOSURE_LIMIT:3", "NAKED_TIME_LIMIT:2"],
+    const beforeCancel = engine.report(T0 + 2).risk;
+    expect(beforeCancel).toEqual({
+      maxUnhedgedExposure: "0", nakedTimeMs: 0, breaches: countPending ? ["EXPOSURE_LIMIT:2"] : [],
+      exposureByUnderlying: { BTC: { maxGrossExposure: "0", maxUnhedgedExposure: "0", maxPotentialExposure: "2", nakedTimeMs: 0 } },
     });
     engine.apply(mark(3));
     engine.apply(mark(4));
     engine.apply(mark(10));
     const report = engine.report(T0 + 10);
     expect(report.legs.map((leg) => leg.status)).toEqual(["cancelled", "cancelled"]);
-    expect(report.risk).toEqual({
-      maxUnhedgedExposure: "3", nakedTimeMs: 4,
-      breaches: ["EXPOSURE_LIMIT:2", "EXPOSURE_LIMIT:3", "NAKED_TIME_LIMIT:2", "NAKED_TIME_LIMIT:3"],
+    expect(report.risk).toEqual(beforeCancel);
+  });
+
+  it.each([0, 90_000])("measures actual BTC net exposure until the hedge fills after %ims", (stagger) => {
+    const spec = specFor(legs, capital, { terminalPolicy: "leave-open" });
+    const [first, second] = dataset();
+    const hedge = { ...second!, observedAt: T0 + stagger };
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [long.key]: long, [short.key]: short }, events: [first!, hedge] });
+    const report = engine.finish(T0 + stagger + HOUR);
+    expect(report.residualExposure).toEqual({ BTC: "0" });
+    expect(report.risk).toMatchObject({
+      maxUnhedgedExposure: "2", nakedTimeMs: stagger,
+      exposureByUnderlying: { BTC: { maxGrossExposure: "4", maxUnhedgedExposure: "2", maxPotentialExposure: "2", nakedTimeMs: stagger } },
     });
+    expect(report.risk.breaches.filter((breach) => breach.startsWith("NAKED_TIME_LIMIT"))).toEqual(stagger ? ["NAKED_TIME_LIMIT:90000"] : []);
+  });
+
+  it("retains the actual duration through terminal close in each underlying's own units", () => {
+    const btc = instrument({ key: "binance:BTC", venue: "binance", productId: "BTC" });
+    const eth = instrument({ key: "binance:ETH", venue: "binance", productId: "ETH", underlying: "ETH" });
+    const spec = specFor([marketLeg("btc", btc.key, "buy", "1"), marketLeg("eth", eth.key, "sell", "3")], fundedCash);
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [btc.key]: btc, [eth.key]: eth }, events: [
+      event("btc-quote", btc.key, T0, { kind: "quote", bid: "99", ask: "100" }),
+      event("eth-quote", eth.key, T0 + 5, { kind: "quote", bid: "100", ask: "101" }),
+      event("btc-mark", btc.key, T0 + 10, { kind: "mark", price: "100" }),
+      event("eth-mark", eth.key, T0 + 15, { kind: "mark", price: "100" }),
+    ] });
+    const report = engine.finish(T0 + 30);
+    expect(report.risk).toMatchObject({
+      maxUnhedgedExposure: "3", nakedTimeMs: 30,
+      exposureByUnderlying: {
+        BTC: { maxGrossExposure: "1", maxUnhedgedExposure: "1", maxPotentialExposure: "1", nakedTimeMs: 30 },
+        ETH: { maxGrossExposure: "3", maxUnhedgedExposure: "3", maxPotentialExposure: "3", nakedTimeMs: 25 },
+      },
+    });
+    expect(engine.state.fills.slice(2)).toMatchObject([
+      { reason: "remediation", sourceEventId: "btc-mark" }, { reason: "remediation", sourceEventId: "eth-mark" },
+    ]);
   });
 
   it("nets to exactly 0.75 after fees and funding, and never lets markout change it", () => {
@@ -347,6 +383,22 @@ describe("lot rules", () => {
     ], [{ account: "cash", venue: "binance", currency: "USDT", amount: "10000" }]);
     expect(() => new ArbitrageEngine({ spec, instruments: { [tiny.key]: tiny }, events: [] })).toThrow(/quantity step/);
   });
+
+  it.each([
+    { term: "quantity", quantity: "0" },
+    { term: "capital", capital: "-1" },
+    { term: "maker fee", makerFee: "0.11" },
+    { term: "order delay", delay: -1 },
+    { term: "exposure limit", exposure: "-1" },
+  ])("rejects invalid $term before any market event", ({ quantity, capital, makerFee, delay, exposure }) => {
+    const spec = specFor([
+      marketLeg("buy", tiny.key, "buy", quantity ?? "1"), marketLeg("sell", tiny.key, "sell", "1"),
+    ], [{ ...fundedCash[0]!, amount: capital ?? "1000" }], {
+      execution: { ...execution, makerFeeRate: makerFee ?? "0", orderDelayMs: delay ?? 0 },
+    });
+    spec.basket.policy.maxUnhedgedExposure = exposure ?? "1";
+    expect(() => new ArbitrageEngine({ spec, instruments: { [tiny.key]: tiny }, events: [] })).toThrow(ArbitrageValidationError);
+  });
 });
 
 describe("position accounting", () => {
@@ -436,7 +488,111 @@ describe("position accounting", () => {
     expect(pending.risk.breaches).toEqual(expect.arrayContaining([
       `MISSING_OFFICIAL_SETTLEMENT:${first.key}`, `MISSING_OFFICIAL_SETTLEMENT:${second.key}`,
     ]));
-    expect(pending.evidence).toMatchObject({ state: "missing", unavailable: [`official settlement for ${first.key}`, `official settlement for ${second.key}`] });
+    expect(pending.evidence).toMatchObject({ state: "missing", unavailable: expect.arrayContaining([`official settlement for ${first.key}`, `official settlement for ${second.key}`]) });
+  });
+});
+
+describe("recorded funding settlements", () => {
+  const swap = instrument({ key: "binance:SWAP", venue: "binance", productId: "SWAP", contractMultiplier: "0.5",
+    conversion: { kind: "split", ratio: "2", effectiveAt: T0 + 70_000 } });
+  const other = instrument({ key: "binance:OTHER-SWAP", venue: "binance", productId: "OTHER-SWAP" });
+  const instruments = { [swap.key]: swap, [other.key]: other };
+  const legs = [marketLeg("short", swap.key, "sell", "2"), marketLeg("other", other.key, "buy", "1")];
+  const settlementTime = T0 + 60_000;
+
+  function fundingSpec(): ExperimentSpec {
+    const spec = specFor(legs, fundedCash, { terminalPolicy: "leave-open", falsification: [
+      { code: "funding", description: "Reject a nonnegative funding result", metric: "fundingPnl", comparator: ">=", threshold: "0" },
+    ] });
+    spec.evidence.funding = "observed";
+    return spec;
+  }
+
+  function settlement(id: string, offset: number, currency = "USDT", rate = "0.01"): MarketEvent {
+    return event(id, swap.key, T0 + offset, { kind: "funding-settlement", rate, amount: "999", currency, settlementTime });
+  }
+
+  function open(offset: number): MarketEvent {
+    return event("open", swap.key, T0 + offset, { kind: "quote", bid: "100", ask: "101" });
+  }
+
+  it.each([60_000, 90_000])("applies zero when the short opens at %ims after the recorded sample starts", (offset) => {
+    const spec = fundingSpec();
+    const engine = ArbitrageEngine.replay({ spec, instruments, events: [open(offset), settlement("late", 100_000)] });
+    const report = engine.finish(T0 + 100_000);
+    expect(report).toMatchObject({ fundingEvents: 1, pnl: { funding: "0" }, evidence: { funding: "observed" } });
+    expect(report.falsification[0]).toMatchObject({ observed: "0", triggered: true, state: "observed" });
+  });
+
+  it("uses the earlier signed base position and latest then-visible price after conversion and official close", () => {
+    const spec = fundingSpec();
+    spec.evidence.funding = "missing";
+    const events = [
+      open(0),
+      event("early-mark", swap.key, T0 + 1, { kind: "mark", price: "100" }),
+      settlement("future-time", 10_000),
+      event("settlement-index", swap.key, T0 + 50_000, { kind: "index", price: "120" }),
+      event("convert", swap.key, T0 + 70_000, { kind: "rule-change", specKey: swap.key, summary: "split" }),
+      event("close", swap.key, T0 + 80_000, { kind: "official-settlement", price: "100", currency: "USDT" }),
+      event("newer-mark", swap.key, T0 + 90_000, { kind: "mark", price: "999" }),
+      settlement("wrong-currency", 99_000, "USDC"),
+      settlement("late", 100_000), settlement("duplicate", 101_000),
+    ];
+    const engine = ArbitrageEngine.replay({ spec, instruments, events }, events.slice(0, -2));
+    const prior = engine.report(T0 + 99_000);
+    expect(prior).toMatchObject({ fundingEvents: 0, evidence: { funding: "invalid" } });
+    expect(prior.accounts[0]).toMatchObject({ funding: "0", positions: [] });
+    expect(prior.falsification[0]).toMatchObject({ observed: null, triggered: false, state: "invalid" });
+    engine.apply(events[8]!);
+    engine.apply(events[9]!);
+    const report = engine.finish(T0 + 101_000);
+    expect(report).toMatchObject({ fundingEvents: 1, pnl: { funding: "1.2", reconciled: true }, evidence: { funding: "observed" } });
+    expect(report.accounts[0]).toMatchObject({ funding: "1.2", positions: [] });
+    expect(report.risk.breaches).toEqual(expect.arrayContaining([
+      `INVALID_FUNDING_SETTLEMENT_TIME:${swap.key}:${settlementTime}`, `FUNDING_CURRENCY_MISMATCH:${swap.key}:${settlementTime}`,
+      `DUPLICATE_FUNDING_SETTLEMENT:${swap.key}:${settlementTime}`,
+    ]));
+    expect(report.outcomeId).toBe(ArbitrageEngine.replay({ spec, instruments, events }).finish(T0 + 101_000).outcomeId);
+  });
+
+  it("reports funding as missing for the applied prefix and detects an actual zero rate", () => {
+    const spec = fundingSpec();
+    const events = [open(0), settlement("zero", 60_000, "USDT", "0")];
+    const engine = ArbitrageEngine.replay({ spec, instruments, events }, events.slice(0, 1));
+    const prefix = engine.report(T0 + 59_999);
+    expect(prefix).toMatchObject({ fundingEvents: 0, pnl: { funding: "0" }, evidence: { funding: "missing" } });
+    expect(prefix.falsification[0]).toMatchObject({ observed: null, triggered: false, state: "missing" });
+    engine.apply(events[1]!);
+    const report = engine.finish(settlementTime);
+    expect(report).toMatchObject({ fundingEvents: 1, pnl: { funding: "0" }, evidence: { funding: "observed" } });
+    expect(report.falsification[0]).toMatchObject({ observed: "0", triggered: true });
+  });
+
+  it("leaves an unpriced funding record unavailable even if a price arrives before receipt", () => {
+    const spec = fundingSpec();
+    const engine = ArbitrageEngine.replay({ spec, instruments, events: [
+      open(0), event("newer-mark", swap.key, T0 + 90_000, { kind: "mark", price: "100" }), settlement("late", 100_000),
+    ] });
+    const report = engine.finish(T0 + 100_000);
+    expect(report).toMatchObject({ pnl: { funding: "0", reconciled: true }, evidence: { funding: "missing" } });
+    expect(report.risk.breaches).toContain(`MISSING_FUNDING_PRICE:${swap.key}:${settlementTime}`);
+    expect(report.falsification[0]).toMatchObject({ observed: null, triggered: false, state: "missing" });
+  });
+
+  it("keeps the recorded subtotal when another held derivative or scheduled settlement is missing", () => {
+    const spec = fundingSpec();
+    const missedTime = T0 + 90_000;
+    const withSchedule = { ...swap, funding: { rate: "0.01", intervalMs: 30_000, settlements: [settlementTime, missedTime] } };
+    const engine = ArbitrageEngine.replay({ spec, instruments: { ...instruments, [swap.key]: withSchedule }, events: [
+      open(0), event("open-other", other.key, T0, { kind: "quote", bid: "99", ask: "100" }),
+      event("mark", swap.key, T0 + 1, { kind: "mark", price: "100" }), settlement("observed", 60_000),
+    ] });
+    const report = engine.finish(missedTime);
+    expect(report).toMatchObject({ fundingEvents: 1, pnl: { funding: "1" }, evidence: { funding: "missing" } });
+    expect(report.evidence.unavailable).toEqual(expect.arrayContaining([
+      `funding settlements for ${other.key}`, `funding settlement for ${swap.key}:${missedTime}`,
+    ]));
+    expect(report.falsification[0]).toMatchObject({ observed: null, triggered: false, state: "missing" });
   });
 });
 
@@ -540,6 +696,31 @@ describe("shared execution liquidity", () => {
     engine.apply(print("fill-copy", 6, "print-1", "3"));
     expect(engine.report(T0 + 6).legs.map((leg) => leg.filled)).toEqual(["2", "1"]);
   });
+
+  it.each(["trade-through", "queue-position", "depth-share"] as const)("prices both passive sides at their limits under %s", (queueModel) => {
+    const makerRule = { ...rule, contractMultiplier: "0.5" };
+    const spec = specFor([
+      { ...marketLeg("bid", rule.key, "buy", "2"), orderType: "limit", limitPrice: "100", postOnly: true },
+      { ...marketLeg("ask", rule.key, "sell", "2"), orderType: "limit", limitPrice: "102", postOnly: true },
+    ], fundedCash, {
+      execution: { ...execution, queueModel, depthShare: "0.75", makerFeeRate: "0.01" }, terminalPolicy: "leave-open",
+    });
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: makerRule }, events: [
+      event("book", rule.key, T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "1" }], asks: [{ price: "102", quantity: "1" }] }),
+      event("sell-through", rule.key, T0 + 1, { kind: "trade", price: "99", quantity: "3", aggressor: "sell", tradeId: "1" }),
+      event("buy-through", rule.key, T0 + 2, { kind: "trade", price: "103", quantity: "3", aggressor: "buy", tradeId: "2" }),
+      event("mark", rule.key, T0 + 3, { kind: "mark", price: "101" }),
+    ] });
+    const report = engine.finish(T0 + 30_002);
+
+    expect(engine.state.fills).toMatchObject([
+      { clientOrderId: "bid", price: "100", quantity: "2", fee: "1", liquidity: "maker", reason: "trade", sourceEventId: "sell-through" },
+      { clientOrderId: "ask", price: "102", quantity: "2", fee: "1.02", liquidity: "maker", reason: "trade", sourceEventId: "buy-through" },
+    ]);
+    expect(report.accounts[0]).toMatchObject({ cash: "999.98", realized: "2", positions: [] });
+    expect(report.pnl).toMatchObject({ netPnl: "-0.02", pricePnl: "2", fees: "2.02", reconciled: true });
+    expect(report.markout).toMatchObject([{ markout: "1" }, { markout: "1" }]);
+  });
 });
 
 describe("quotes, cash limits and markout", () => {
@@ -562,6 +743,7 @@ describe("quotes, cash limits and markout", () => {
     expect(engine.state.fills.map(({ side, price, reason }) => [side, price, reason])).toEqual([
       ["sell", "90", "quote"], ["buy", "110", "quote"],
     ]);
+    expect(engine.state.fills.map((fill) => fill.sourceEventId)).toEqual(["bid-only", "ask-only"]);
     expect(engine.report(T0 + 3).risk.breaches).toContain(`QUOTE_ONLY_FILL:${rule.key}`);
   });
 
@@ -579,6 +761,24 @@ describe("quotes, cash limits and markout", () => {
     expect(engine.state.fills).toMatchObject([
       { side: "buy", price: "101", quantity: "1", reason: "book" },
       { side: "sell", price: "98", quantity: "1", reason: "book" },
+    ]);
+  });
+
+  it("attributes delayed book fills to the snapshot or delta that supplied each level", () => {
+    const rule = instrument({ key: "binance:DELAYED", venue: "binance", productId: "DELAYED" });
+    const spec = specFor([marketLeg("buy", rule.key, "buy", "2"), marketLeg("sell", rule.key, "sell", "1")], fundedCash, {
+      execution: { ...execution, orderDelayMs: 10 }, terminalPolicy: "leave-open",
+    });
+    const engine = ArbitrageEngine.replay({ spec, instruments: { [rule.key]: rule }, events: [
+      event("snapshot", rule.key, T0, { kind: "book-snapshot", bids: [{ price: "99", quantity: "1" }],
+        asks: [{ price: "101", quantity: "1" }, { price: "102", quantity: "1" }] }),
+      event("delta", rule.key, T0 + 5, { kind: "book-delta", side: "ask", price: "100", quantity: "1" }),
+      event("activation", rule.key, T0 + 10, { kind: "mark", price: "100" }),
+    ] });
+    expect(engine.state.fills).toMatchObject([
+      { reason: "book", price: "100", at: T0 + 10, sourceEventId: "delta" },
+      { reason: "book", price: "101", at: T0 + 10, sourceEventId: "snapshot" },
+      { reason: "book", price: "99", at: T0 + 10, sourceEventId: "snapshot" },
     ]);
   });
 
@@ -605,7 +805,7 @@ describe("quotes, cash limits and markout", () => {
   it.each([
     { source: "book-snapshot", cash: "25.75", fee: "1.25" },
     { source: "quote", cash: "25.75", fee: "1.25" },
-    { source: "trade", cash: "24.5", fee: "2.5" },
+    { source: "trade", cash: "24.225", fee: "2.525" },
   ] as const)("rounds a spot fill from $source down to the affordable lot including fees", ({ source, cash, fee }) => {
     const spot = instrument({ key: "binance:CASH", venue: "binance", productId: "CASH", marketType: "spot", quantityUnit: "base", quantityStep: "0.25" });
     const other = instrument({ key: "binance:OTHER", venue: "binance", productId: "OTHER", marketType: "spot", quantityUnit: "base" });

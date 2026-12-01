@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { eq } from "drizzle-orm";
-import { canonicalJson, DEFAULT_WORKSPACE_STATE, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint } from "@newbeing/core";
+import { canonicalJson, DEFAULT_WORKSPACE_STATE, type ExperimentSpec, type FillRecord, type InstrumentSpecVersion, type MarketEvent, type RunCheckpoint, type RunReport } from "@newbeing/core";
 import {
-  ArbitrageReplayBlockedError, arbitrageRuns, closeDatabaseForTests, eventChunkPath, eventDatasets, EVENTS_PER_CHUNK, getDatabase, getEventDatasetRow,
+  ArbitrageParentSpecNotFoundError, ArbitrageReplayBlockedError, InvalidArbitrageStressCursorError, arbitrageRuns, closeDatabaseForTests,
+  eventChunkPath, eventDatasets, EVENTS_PER_CHUNK, getArbitrageRunFills, getDatabase, getEventDatasetRow, getExperimentSpec,
   getInstrumentSpec, getInstrumentSpecByHash, getRunCheckpoint, getRunReport, identifyEventDataset, instrumentSpecs,
-  listEventDatasets, listRuns, loadEventDataset, publishInstrumentRule, recoverEventDatasets, saveEventDataset,
-  saveInstrumentSpec, saveRunCheckpoint, saveWorkspaceState, storageDirectory, type EventPublishStage,
+  listArbitrageStressRuns, listEventDatasets, listRuns, loadEventDataset, publishFrozenExperimentSpec, publishInstrumentRule,
+  recoverEventDatasets, saveArbitrageStressRun, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
+  saveRunReport, saveWorkspaceState, storageDirectory, type EventPublishStage,
 } from "../src/index.js";
 
 const T0 = 1_760_000_000_000;
@@ -253,6 +255,40 @@ describe("immutable event dataset", () => {
   });
 });
 
+function experiment(specId: string): ExperimentSpec {
+  return {
+    specId, parentSpecId: null, hypothesis: "storage fixture", datasetId: `sha256:${"a".repeat(64)}`,
+    instruments: [], instrumentSpecs: [],
+    basket: { id: specId, hypothesis: "storage fixture", legs: [], policy: {
+      maxUnhedgedExposure: "0", maxNakedTimeMs: 0, countPendingExposure: true, failurePolicy: "hold-and-flag",
+      remediationPriceLimit: null, exitPriceLimit: null,
+    } },
+    execution: { id: "fixture", version: "1", orderDelayMs: 0, cancelDelayMs: 0, queueModel: "trade-through",
+      depthShare: null, makerFeeRate: "0", takerFeeRate: "0", slippageRate: "0" },
+    fees: { maker: "0", taker: "0", fundingScenario: "none" }, latency: { orderMs: 0, cancelMs: 0 },
+    capital: [], terminalPolicy: "leave-open", sample: { startAt: T0, endAt: T0 }, falsification: [],
+    evidence: { dataset: "test-fixture", instruments: "observed", funding: "missing", fx: "missing", depth: "missing" },
+    implementation: { format: 1, hash: "fixture-implementation", components: [] }, createdAt: CREATED_AT,
+  };
+}
+
+function reportFor(specId: string): RunReport {
+  return {
+    runId: specId, specId, outcomeId: `outcome-${specId}`, status: "completed", legs: [], accounts: [],
+    residualExposure: {}, fundingEvents: 0, markout: [], falsification: [], createdAt: CREATED_AT,
+    pnl: { currency: null, netPnl: null, pricePnl: "0", fees: "0", funding: "0", borrowFees: "0", cashDelta: "0",
+      positionValueDelta: "0", reconciled: true, comparable: false, note: null },
+    risk: { maxUnhedgedExposure: "0", nakedTimeMs: 0, breaches: [] },
+    costs: { fees: "0", slippage: "0", funding: "0", borrow: "0" },
+    evidence: { provenance: ["test-fixture"], state: "observed", unavailable: [] },
+  };
+}
+
+const fill: FillRecord = {
+  clientOrderId: "fixture-order", instrumentKey: rule.key, account: "fixture-account", side: "buy", price: "100",
+  quantity: "1", fee: "0", liquidity: "maker", at: T0, reason: "trade",
+};
+
 describe("Arbitrage storage", () => {
   it("resolves an earlier immutable rule by hash and selects the newest visible, effective rule", () => {
     const original = saveInstrumentSpec(rule);
@@ -291,6 +327,11 @@ describe("Arbitrage storage", () => {
     expect(() => recoverEventDatasets()).toThrow(ArbitrageReplayBlockedError);
     expect(() => saveInstrumentSpec(rule)).toThrow(ArbitrageReplayBlockedError);
     expect(() => publishInstrumentRule(rule)).toThrow(ArbitrageReplayBlockedError);
+    const spec = experiment("fixture-spec");
+    const child = { ...experiment("fixture-scenario"), parentSpecId: spec.specId, stressScenario: { label: "fixture" } };
+    expect(() => publishFrozenExperimentSpec(spec)).toThrow(ArbitrageReplayBlockedError);
+    expect(() => saveRunReport(reportFor(spec.specId), [])).toThrow(ArbitrageReplayBlockedError);
+    expect(() => saveArbitrageStressRun(child, reportFor(child.specId), [fill])).toThrow(ArbitrageReplayBlockedError);
     expect(() => saveRunCheckpoint({
       runId: "fixture-run", specId: "fixture-spec", eventCursor: null, state: "{}", ledger: "{}", pendingOrders: "[]", updatedAt: CREATED_AT,
     })).toThrow(ArbitrageReplayBlockedError);
@@ -315,5 +356,125 @@ describe("Arbitrage storage", () => {
       { ...legacy, hasReport: true },
       { runId: checkpoint.runId, specId: checkpoint.specId, outcomeId: "", status: "running", createdAt: CREATED_AT, hasReport: false },
     ]);
+  });
+
+  it("returns the first publication time and requires a stored parent for frozen publication", () => {
+    const parent = experiment("parent");
+    const child = { ...experiment("child"), parentSpecId: parent.specId };
+    expect(() => publishFrozenExperimentSpec(child)).toThrow(ArbitrageParentSpecNotFoundError);
+    expect(getExperimentSpec(child.specId)).toBeUndefined();
+    const historical = { ...child, specId: "historical-child" };
+    expect(saveExperimentSpec(historical)).toBe(historical.specId);
+    expect(publishFrozenExperimentSpec(parent)).toBe(CREATED_AT);
+    expect(publishFrozenExperimentSpec(child)).toBe(CREATED_AT);
+    expect(publishFrozenExperimentSpec({ ...child, createdAt: REIMPORT_AT })).toBe(CREATED_AT);
+    expect(() => publishFrozenExperimentSpec({ ...child, hypothesis: "changed" })).toThrow(/write-once/);
+    expect(getExperimentSpec(child.specId)).toEqual(child);
+  });
+
+  it("preserves the highest checkpoint cursor, retains a pause and protects the finished run", () => {
+    const report = reportFor("checkpointed");
+    const checkpoint: RunCheckpoint = {
+      runId: report.runId, specId: report.specId, eventCursor: "10", state: "{}", ledger: "{}", pendingOrders: "[]", updatedAt: CREATED_AT,
+    };
+    saveRunCheckpoint(checkpoint, "paused");
+    saveRunCheckpoint({ ...checkpoint, eventCursor: "9", updatedAt: REIMPORT_AT });
+    expect(getRunCheckpoint(report.runId)).toEqual(checkpoint);
+    saveRunCheckpoint(checkpoint);
+    expect(listRuns()[0]?.status).toBe("paused");
+    saveRunCheckpoint({ ...checkpoint, eventCursor: "11" });
+    expect(listRuns()[0]?.status).toBe("running");
+    saveRunReport(report, []);
+    saveRunCheckpoint({ ...checkpoint, eventCursor: "12" }, "paused");
+    expect(getRunReport(report.runId)).toEqual(report);
+    expect(getRunCheckpoint(report.runId)).toBeUndefined();
+    expect(listRuns()[0]?.status).toBe("completed");
+  });
+
+  it("reopens legacy reports and distinguishes unavailable fills from an observed empty result", () => {
+    const legacy = reportFor("legacy");
+    const sqlite = new Database(path.join(directory, "newbeing.sqlite"));
+    try {
+      sqlite.exec(`CREATE TABLE arbitrage_runs (
+        run_id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, outcome_id TEXT NOT NULL, status TEXT NOT NULL,
+        checkpoint TEXT, report TEXT, created_at TEXT NOT NULL
+      )`);
+      sqlite.prepare("INSERT INTO arbitrage_runs VALUES (?, ?, ?, ?, NULL, ?, ?)")
+        .run(legacy.runId, legacy.specId, legacy.outcomeId, legacy.status, canonicalJson(legacy), legacy.createdAt);
+    } finally {
+      sqlite.close();
+    }
+
+    expect(getRunReport(legacy.runId)).toEqual(legacy);
+    saveRunReport(legacy, []);
+    expect(getArbitrageRunFills(legacy.runId)).toEqual({ items: null, nextCursor: null });
+    const empty = reportFor("empty");
+    saveRunReport(empty, []);
+    closeDatabaseForTests();
+    expect(getRunReport(empty.runId)).toEqual(empty);
+    expect(getArbitrageRunFills(empty.runId)).toEqual({ items: [], nextCursor: null });
+    expect(getRunReport(legacy.runId)).toEqual(legacy);
+  });
+
+  it("paginates ordered fill evidence and rejects drift without duplicating rows on retry", () => {
+    const report = reportFor("filled");
+    const fills = Array.from({ length: 202 }, (_, index) => ({ ...fill, at: T0 + index }));
+    saveRunReport(report, fills);
+    saveRunReport(report, fills);
+    expect(() => saveRunReport(report, fills.slice(1))).toThrow(/fill evidence drift/);
+    expect(() => getArbitrageRunFills(report.runId, { cursor: -1 })).toThrow(RangeError);
+    expect(getArbitrageRunFills(report.runId).items).toHaveLength(20);
+    const page = getArbitrageRunFills(report.runId, { limit: 500 });
+    expect(page).toEqual({ items: fills.slice(0, 200).map((item, sequence) => ({ ...item, sequence })), nextCursor: 199 });
+    expect(getArbitrageRunFills(report.runId, { cursor: page.nextCursor! })).toEqual({
+      items: fills.slice(200).map((item, index) => ({ ...item, sequence: index + 200 })), nextCursor: null,
+    });
+  });
+
+  it("rolls back stress children, reports and earlier fill rows together", () => {
+    const parent = experiment("parent");
+    const child = { ...experiment("scenario"), parentSpecId: parent.specId, stressScenario: { label: "cost" } };
+    const report = reportFor(child.specId);
+    const fills = [fill, { ...fill, at: T0 + 1 }];
+    publishFrozenExperimentSpec(parent);
+    const sqlite = getDatabase().$client;
+    sqlite.exec(`CREATE TEMP TRIGGER fail_fill BEFORE INSERT ON arbitrage_run_fills
+      WHEN NEW.sequence = 1 BEGIN SELECT RAISE(ABORT, 'fill write failure'); END`);
+    expect(() => saveArbitrageStressRun(child, report, fills)).toThrow(/fill write failure/);
+    expect(getExperimentSpec(child.specId)).toBeUndefined();
+    expect(getRunReport(report.runId)).toBeUndefined();
+    expect(getArbitrageRunFills(report.runId)).toEqual({ items: null, nextCursor: null });
+    expect(sqlite.prepare("SELECT count(*) AS count FROM arbitrage_run_fills").get()).toEqual({ count: 0 });
+
+    sqlite.exec("DROP TRIGGER fail_fill");
+    expect(saveArbitrageStressRun(child, report, fills)).toBe(CREATED_AT);
+    expect(saveArbitrageStressRun({ ...child, createdAt: REIMPORT_AT }, report, fills)).toBe(CREATED_AT);
+    expect(getArbitrageRunFills(report.runId)).toEqual({ items: fills.map((item, sequence) => ({ ...item, sequence })), nextCursor: null });
+  });
+
+  it("paginates equal-time stress runs with a stable child key and rejects cursors outside the page scope", () => {
+    for (const parent of ["parent-a", "parent-b"]) publishFrozenExperimentSpec(experiment(parent));
+    const ordinaryChild = { ...experiment("ordinary-child"), parentSpecId: "parent-a" };
+    publishFrozenExperimentSpec(ordinaryChild);
+    saveRunReport(reportFor(ordinaryChild.specId));
+    for (const [specId, parentSpecId, createdAt] of [
+      ["scenario-a", "parent-a", CREATED_AT], ["scenario-c", "parent-a", CREATED_AT], ["scenario-b", "parent-a", CREATED_AT],
+      ["scenario-newer", "parent-a", REIMPORT_AT], ["scenario-foreign", "parent-b", REIMPORT_AT],
+    ] as const) {
+      const child = { ...experiment(specId), parentSpecId, createdAt, stressScenario: { label: specId } };
+      saveArbitrageStressRun(child, reportFor(child.specId));
+    }
+
+    const page = listArbitrageStressRuns("parent-a", { limit: 2 });
+    expect(page.items.map(({ report, createdAt }) => [report.specId, createdAt])).toEqual([
+      ["scenario-newer", REIMPORT_AT], ["scenario-c", CREATED_AT],
+    ]);
+    expect(page.nextCursor).toBe("scenario-c");
+    const last = listArbitrageStressRuns("parent-a", { cursor: page.nextCursor!, limit: 2 });
+    expect(last.items.map(({ scenario }) => scenario.label)).toEqual(["scenario-b", "scenario-a"]);
+    expect(last.nextCursor).toBeNull();
+    for (const cursor of ["scenario-foreign", "ordinary-child", "missing"]) {
+      expect(() => listArbitrageStressRuns("parent-a", { cursor })).toThrow(InvalidArbitrageStressCursorError);
+    }
   });
 });

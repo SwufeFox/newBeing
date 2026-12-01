@@ -22,7 +22,7 @@ AI 负责理解问题、按流程调用工具和解释结果；市场数据、�
 
 ## 当前可用能力
 
-当前 MCP 注册 26 个工具：
+当前 MCP 注册 34 个工具。
 
 - 上下文与行情：`get_workspace_context`、`get_market_data`。
 - 策略与研究：`list_strategies`、`get_strategy`、`run_backtest`、`get_backtest_result`、`list_experiments`。
@@ -30,7 +30,8 @@ AI 负责理解问题、按流程调用工具和解释结果；市场数据、�
 - 草稿与本地导航：`create_strategy`、`update_strategy`、`open_workspace_view`。
 - Paper：`get_portfolio`、`prepare_order`。
 - 衍生品只读：`list_derivative_instruments`、`get_derivative_market`、`get_derivative_portfolio`。
-- 套利实验：`list_arbitrage_datasets`、`get_arbitrage_opportunities`、`list_arbitrage_experiments`、`freeze_arbitrage_experiment`、`run_arbitrage_experiment`、`get_arbitrage_run`、`list_arbitrage_runs`。它们与 Web 共用应用层用例：冻结的实验只回放已记录事件，不取当前行情，不复制撮合或账本计算；Frozen Replay 期间同样被拒绝。详见 [套利实验台](arbitrage-lab.md)。
+- 套利数据和规则：`list_arbitrage_datasets`、`capture_arbitrage_dataset`、`import_arbitrage_dataset`、`get_arbitrage_dataset`、`list_arbitrage_instruments`、`publish_arbitrage_instrument`、`get_arbitrage_opportunities`。
+- 套利实验与历史：`list_arbitrage_experiments`、`get_arbitrage_experiment`、`freeze_arbitrage_experiment`、`run_arbitrage_experiment`、`list_arbitrage_runs`、`get_arbitrage_run`、`run_arbitrage_stress`、`get_arbitrage_stress`。冻结运行与 Web 共用应用层，回放已记录事件。Frozen Replay 期间服务拒绝套利读写。[套利实验台](arbitrage-lab.md)
 
 `get_market_data` 默认只返回范围、缺口和来源摘要，传 `include_bars: true` 才返回最多 500 根 bars。行情、回测和 Paper 账户读取可显式传 `exchange`，省略时沿用工作区 venue；`prepare_order` 仍绑定当前 workspace。`run_backtest` 默认仍会选择本地 Research 视图以兼容旧客户端；AI 流程应传 `open_in_workspace: false`，除非用户要求切换本地视图。草稿源码不可执行；Paper 预览只能由用户在 UI 确认。Frozen Replay 由服务端限制 venue、已揭示行情和研究历史。
 

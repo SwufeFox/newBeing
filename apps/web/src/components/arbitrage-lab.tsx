@@ -22,9 +22,12 @@ interface ArbitrageCopy {
   reportLoading: string; reportEmpty: string; viewReport: string;
   net: string; pnlUnavailable: string; reconciled: string; notReconciled: string;
   awaitingSettlement: string; settlementMissing: string;
-  fees: string; funding: string; fundingMissing: string;
+  fees: string; funding: string;
+  fundingStates: Record<Exclude<NonNullable<RunReport["evidence"]["funding"]>, "observed">, string>;
+  fundingIncomplete: string;
   residual: string; flat: string;
   exposures: string; naked: string; breaches: string;
+  grossExposure: string; netExposure: string; potentialExposure: string;
   accounts: string; legs: string;
   markout: string;
   falsification: string; unavailable: string;
@@ -46,9 +49,12 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     reportLoading: "Loading run evidence…", reportEmpty: "No run evidence yet.", viewReport: "View saved evidence",
     net: "Net PnL", pnlUnavailable: "Unavailable", reconciled: "Reconciled", notReconciled: "Not reconciled",
     awaitingSettlement: "Awaiting official settlement", settlementMissing: "The recorded events ended without settlement evidence for the open positions.",
-    fees: "Fees", funding: "Funding", fundingMissing: "Funding not recorded",
+    fees: "Fees", funding: "Funding",
+    fundingStates: { missing: "Funding not recorded", invalid: "Invalid funding evidence", assumed: "Funding assumed", "not-applicable": "Not applicable" },
+    fundingIncomplete: "Funding evidence incomplete",
     residual: "Residual exposure", flat: "Flat",
     exposures: "Maximum unhedged exposure", naked: "Longest naked time", breaches: "Risk breaches",
+    grossExposure: "Peak gross exposure", netExposure: "Peak net exposure", potentialExposure: "Peak potential exposure",
     accounts: "Accounts", legs: "Legs",
     markout: "Markout samples (diagnostic; never added to PnL)",
     falsification: "Falsification conditions", unavailable: "Not modelled",
@@ -68,9 +74,12 @@ const COPY: Record<UiLocale, ArbitrageCopy> = {
     reportLoading: "正在读取运行证据…", reportEmpty: "尚无运行证据。", viewReport: "查看已保存的证据",
     net: "净收益", pnlUnavailable: "暂不可用", reconciled: "已对账", notReconciled: "未对账",
     awaitingSettlement: "等待官方结算", settlementMissing: "记录结束时仍缺少未平仓头寸的结算证据。",
-    fees: "费用", funding: "资金费", fundingMissing: "未记录资金费",
+    fees: "费用", funding: "资金费",
+    fundingStates: { missing: "未记录资金费", invalid: "资金费证据无效", assumed: "资金费来自假设", "not-applicable": "不适用" },
+    fundingIncomplete: "资金费证据不完整",
     residual: "残余敞口", flat: "已平",
     exposures: "最大未对冲敞口", naked: "最长裸露时间", breaches: "风险违规",
+    grossExposure: "峰值总敞口", netExposure: "峰值净敞口", potentialExposure: "峰值潜在敞口",
     accounts: "账户", legs: "腿",
     markout: "标记差样本（仅诊断，不计入收益）",
     falsification: "证伪条件", unavailable: "未建模",
@@ -392,6 +401,8 @@ function OpportunityLeg({ leg }: { leg: ArbitrageOpportunityLeg }): React.JSX.El
 
 function RunEvidence({ report, copy }: { report: RunReport; copy: ArbitrageCopy }): React.JSX.Element {
   const flat = Object.values(report.residualExposure).every((value) => Number(value) === 0);
+  const funding = report.evidence.funding ?? (report.fundingEvents > 0 ? "observed" : "missing");
+  const exposureByUnderlying = report.risk.exposureByUnderlying;
   const awaitingSettlement = report.status === "awaiting-settlement";
   const settlementInstruments = awaitingSettlement ? report.risk.breaches
     .filter((breach) => breach.startsWith(MISSING_SETTLEMENT))
@@ -414,10 +425,27 @@ function RunEvidence({ report, copy }: { report: RunReport; copy: ArbitrageCopy 
         )}
         <dl className="arbitrage-lab-figures">
           <div><dt>{copy.fees}</dt><dd>{report.pnl.fees}</dd></div>
-          <div><dt>{copy.funding}</dt><dd>{report.fundingEvents === 0 ? copy.fundingMissing : report.pnl.funding}</dd></div>
-          <div><dt>{copy.exposures}</dt><dd>{report.risk.maxUnhedgedExposure}</dd></div>
-          <div><dt>{copy.naked}</dt><dd>{copy.seconds(report.risk.nakedTimeMs)}</dd></div>
+          <div>
+            <dt>{copy.funding}</dt>
+            <dd>{funding === "observed" ? report.pnl.funding : report.fundingEvents === 0 ? copy.fundingStates[funding]
+              : <>{report.pnl.funding} <span className="arbitrage-lab-note">{funding === "missing" ? copy.fundingIncomplete : copy.fundingStates[funding]}</span></>}</dd>
+          </div>
+          {exposureByUnderlying === undefined && <>
+            <div><dt>{copy.exposures}</dt><dd>{report.risk.maxUnhedgedExposure}</dd></div>
+            <div><dt>{copy.naked}</dt><dd>{copy.seconds(report.risk.nakedTimeMs)}</dd></div>
+          </>}
         </dl>
+        {exposureByUnderlying && Object.entries(exposureByUnderlying).map(([underlying, risk]) => (
+          <div key={underlying}>
+            <h3 className="arbitrage-lab-note mono">{underlying}</h3>
+            <dl className="arbitrage-lab-figures">
+              <div><dt>{copy.grossExposure}</dt><dd>{risk.maxGrossExposure} {underlying}</dd></div>
+              <div><dt>{copy.netExposure}</dt><dd>{risk.maxUnhedgedExposure} {underlying}</dd></div>
+              <div><dt>{copy.potentialExposure}</dt><dd>{risk.maxPotentialExposure} {underlying}</dd></div>
+              <div><dt>{copy.naked}</dt><dd>{risk.nakedTimeMs} ms</dd></div>
+            </dl>
+          </div>
+        ))}
       </div>
 
       <div className="arbitrage-lab-card">

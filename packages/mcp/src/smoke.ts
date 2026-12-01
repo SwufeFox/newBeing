@@ -1,34 +1,39 @@
-import { Client } from "@modelcontextprotocol/client";
+import { Client, type CallToolResult } from "@modelcontextprotocol/client";
 import type { ArbitrageStressComparison, ArbitrageStressResult } from "@newbeing/application";
-import { DEFAULT_WORKSPACE_STATE, MAX_RESEARCH_BARS, type InstrumentSpecVersion, type ReplaySession } from "@newbeing/core";
-import { beginPaperIntent, identifyDataset, listPaperRecoveries, paperAccountId, advanceReplaySession, closeDatabaseForTests, commandReplay, createConfiguredReplaySession, saveDatasetSnapshot, saveWorkspaceState, saveEventDataset, saveInstrumentSpec } from "@newbeing/storage";
+import { DEFAULT_WORKSPACE_STATE, MAX_RESEARCH_BARS, type EventDatasetManifest, type ExperimentSpec, type FillRecord, type InstrumentSpecVersion, type MarketEvent, type ReplaySession, type RunReport } from "@newbeing/core";
+import { beginPaperIntent, identifyDataset, listPaperRecoveries, paperAccountId, advanceReplaySession, closeDatabaseForTests, commandReplay, createConfiguredReplaySession, saveDatasetSnapshot, saveWorkspaceState } from "@newbeing/storage";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { deepStrictEqual } from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as z from "zod/v4";
 
-const client = new Client({ name: "newbeing-mcp-smoke", version: "0.1.0" });
+const clientInfo = { name: "newbeing-mcp-smoke", version: "0.1.0" };
+let client = new Client(clientInfo);
 const projectRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const serverPath = fileURLToPath(new URL("./server.ts", import.meta.url));
 const dataDirectory = mkdtempSync(path.join(tmpdir(), "newbeing-mcp-smoke-"));
 const previousDataDirectory = process.env.NEWBEING_DATA_DIR;
 process.env.NEWBEING_DATA_DIR = dataDirectory;
-const transport = new StdioClientTransport({
-  command: process.execPath,
-  args: ["--import", "tsx", serverPath],
-  cwd: `${projectRoot}/packages/mcp`,
-  env: {
-    PATH: process.env.PATH ?? "",
-    NODE_ENV: "test",
-    NEWBEING_E2E_FIXTURES: "1",
-    NEWBEING_DATA_DIR: dataDirectory,
-  },
-  stderr: "inherit",
-});
+function createTransport() {
+  return new StdioClientTransport({
+    command: process.execPath,
+    args: ["--import", "tsx", serverPath],
+    cwd: `${projectRoot}/packages/mcp`,
+    env: {
+      PATH: process.env.PATH ?? "",
+      NODE_ENV: "test",
+      NEWBEING_E2E_FIXTURES: "1",
+      NEWBEING_MARKET_DATA_FIXTURE: "1",
+      NEWBEING_DATA_DIR: dataDirectory,
+    },
+    stderr: "inherit",
+  });
+}
 
-function readPayload(result: Awaited<ReturnType<typeof client.callTool>>): Record<string, unknown> {
+function readPayload(result: CallToolResult): Record<string, unknown> {
   if (result.isError) throw new Error("MCP tool invocation returned an error.");
   const text = result.content.find((item) => item.type === "text");
   if (!text || text.type !== "text") throw new Error("MCP tool invocation returned no text payload.");
@@ -52,20 +57,43 @@ const structuredSweepFailureSchema = z.object({
   error: z.object({ code: z.string(), nextAction: z.string() }),
 });
 
+function readArbitragePayload(result: CallToolResult): Record<string, unknown> {
+  const payload = readPayload(result);
+  deepStrictEqual(result.structuredContent, { result: payload }, "Arbitrage text and structured success differ.");
+  return payload;
+}
 
-function arbitrageEvents() {
-  const T0 = 1_760_000_000_000;
-  const base = (id: string, instrumentKey: string, observedAt: number, payload: Record<string, unknown>, venue: "binance" | "okx") => ({
-    id, kind: payload.kind as string, instrumentKey, venue, exchangeTime: observedAt, observedAt,
-    timePrecisionMs: 1, sequence: null, collectorVersion: "smoke/1.0.0",
-    provenance: "test-fixture" as const, quality: "ok" as const, payload,
+const arbitrageFailureSchema = z.object({
+  schemaVersion: z.literal(1),
+  ok: z.literal(false),
+  error: z.object({ code: z.string(), message: z.string().min(1), retryable: z.boolean(), nextAction: z.string().min(1) }),
+});
+
+function expectArbitrageFailure(result: CallToolResult, code: string) {
+  const text = result.content.find((item) => item.type === "text");
+  if (!result.isError || !text || text.type !== "text") throw new Error(`Expected MCP failure ${code}.`);
+  const failure = arbitrageFailureSchema.parse(result.structuredContent);
+  deepStrictEqual(failure, JSON.parse(text.text));
+  deepStrictEqual(failure.error.code, code, failure.error.message);
+  return failure.error;
+}
+
+const SAMPLE_START = 1_760_000_000_000;
+const SAMPLE_END = SAMPLE_START + 60_000;
+
+function arbitrageEvents(): MarketEvent[] {
+  const base = (id: string, instrumentKey: string, observedAt: number, payload: MarketEvent["payload"], venue: "binance" | "okx"): MarketEvent => ({
+    id, kind: payload.kind, instrumentKey, venue, exchangeTime: observedAt, observedAt,
+    timePrecisionMs: 1, sequence: null, collectorVersion: "smoke/1.0.0", provenance: "test-fixture", quality: "ok", payload,
   });
   return [
-    base("a1", "binance:BTCUSDT", T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }, "binance"),
-    base("a2", "okx:BTC-USDT-SWAP", T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "500" }], asks: [{ price: "102", quantity: "500" }] }, "okx"),
-    base("a3", "binance:BTCUSDT", T0 + 60_000, { kind: "mark", price: "101" }, "binance"),
-    base("a4", "okx:BTC-USDT-SWAP", T0 + 60_000, { kind: "mark", price: "101" }, "okx"),
-  ] as never;
+    base("before-sample", "binance:BTCUSDT", SAMPLE_START - 1, { kind: "mark", price: "99" }, "binance"),
+    base("a1", "binance:BTCUSDT", SAMPLE_START, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }, "binance"),
+    base("a2", "okx:BTC-USDT-SWAP", SAMPLE_START, { kind: "book-snapshot", bids: [{ price: "101", quantity: "500" }], asks: [{ price: "102", quantity: "500" }] }, "okx"),
+    base("a3", "binance:BTCUSDT", SAMPLE_END, { kind: "mark", price: "101" }, "binance"),
+    base("a4", "okx:BTC-USDT-SWAP", SAMPLE_END, { kind: "mark", price: "101" }, "okx"),
+    base("after-sample", "binance:BTCUSDT", SAMPLE_END + 1, { kind: "mark", price: "150" }, "binance"),
+  ];
 }
 
 function arbitrageRule(key: string, venue: "binance" | "okx", productId: string, extra: Partial<InstrumentSpecVersion>): InstrumentSpecVersion {
@@ -84,7 +112,7 @@ function arbitrageSpotRule(): InstrumentSpecVersion {
 }
 
 function arbitragePerpRule(): InstrumentSpecVersion {
-  return arbitrageRule("okx:BTC-USDT-SWAP", "okx", "BTC-USDT-SWAP", { contractMultiplier: "1" });
+  return arbitrageRule("okx:BTC-USDT-SWAP", "okx", "BTC-USDT-SWAP", { contractMultiplier: "0.01", marginCurrency: "USDT" });
 }
 
 function baseArbitrageArguments(datasetId: string) {
@@ -115,13 +143,20 @@ function baseArbitrageArguments(datasetId: string) {
 }
 
 try {
-  await client.connect(transport);
+  await client.connect(createTransport());
   const tools = await client.listTools();
   const names = tools.tools.map((tool) => tool.name);
   const required = ["get_workspace_context", "get_market_data", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "prepare_order"];
   const missing = required.filter((name) => !names.includes(name));
   if (missing.length > 0) throw new Error(`MCP tool registration missing: ${missing.join(", ")}`);
-  const expected = ["get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view", "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio", "list_arbitrage_datasets", "get_arbitrage_opportunities", "list_arbitrage_experiments", "freeze_arbitrage_experiment", "run_arbitrage_experiment", "get_arbitrage_run", "list_arbitrage_runs", "run_arbitrage_stress", "get_arbitrage_stress"];
+  const expected = [
+    "get_workspace_context", "get_market_data", "list_strategies", "get_strategy", "create_strategy", "run_backtest", "run_research_sweep",
+    "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "update_strategy", "open_workspace_view",
+    "get_portfolio", "prepare_order", "list_derivative_instruments", "get_derivative_market", "get_derivative_portfolio",
+    "list_arbitrage_datasets", "get_arbitrage_opportunities", "list_arbitrage_experiments", "get_arbitrage_experiment", "freeze_arbitrage_experiment",
+    "run_arbitrage_experiment", "get_arbitrage_run", "list_arbitrage_runs", "run_arbitrage_stress", "get_arbitrage_stress",
+    "capture_arbitrage_dataset", "import_arbitrage_dataset", "get_arbitrage_dataset", "list_arbitrage_instruments", "publish_arbitrage_instrument",
+  ];
   if (names.length !== expected.length || expected.some((name) => !names.includes(name))) throw new Error("MCP execution surface changed; only the approved tools may be registered.");
   const prompts = await client.listPrompts();
   if (["research_question", "explain_result", "replay_review"].some((name) => !prompts.prompts.some((prompt) => prompt.name === name))) throw new Error("MCP prompt registration is incomplete.");
@@ -132,40 +167,125 @@ try {
   const guide = await client.readResource({ uri: "newbeing://agent-guide/v1" });
   if (!guide.contents.some((item) => "text" in item && item.text.includes(`${MAX_RESEARCH_BARS.toLocaleString("en-US")} completed bars`) && item.text.includes("candidateRuns") && item.text.includes("SWEEP_NO_FINITE_TRAINING_SHARPE"))) throw new Error("MCP agent guide omitted bounded sweep evidence or stable failure guidance.");
   /* ── Arbitrage Lab: the same application use cases the web routes call. ── */
-  const arbitrageDataset = await client.callTool({ name: "list_arbitrage_datasets", arguments: {} });
-  const arbitrageDatasets = readPayload(arbitrageDataset) as { datasets: unknown[] };
-  if (!Array.isArray(arbitrageDatasets.datasets)) throw new Error("Arbitrage dataset listing is not an array.");
+  const initialDatasets = readArbitragePayload(await client.callTool({ name: "list_arbitrage_datasets", arguments: {} }));
+  deepStrictEqual(initialDatasets.datasets, [], "MCP arbitrage must start with an empty dataset registry.");
+  const importCall = { name: "import_arbitrage_dataset", arguments: { events: arbitrageEvents() } };
+  const { manifest: importedDataset } = readArbitragePayload(await client.callTool(importCall)) as { manifest: EventDatasetManifest };
+  const datasetId = importedDataset.datasetId;
+  const readDatasetCall = { name: "get_arbitrage_dataset", arguments: { dataset_id: datasetId } };
+  const savedDataset = readArbitragePayload(await client.callTool(readDatasetCall));
+  deepStrictEqual(savedDataset.manifest, importedDataset, "Arbitrage dataset lookup changed its published manifest.");
+  deepStrictEqual(importedDataset.provenance, ["test-fixture"]);
+  deepStrictEqual(importedDataset.range, { startAt: SAMPLE_START - 1, endAt: SAMPLE_END + 1 });
 
-  const arbitrationSpec = saveEventDataset(arbitrageEvents(), { createdAt: "2026-12-01T00:00:00.000Z" });
-  for (const spec of [arbitrageSpotRule(), arbitragePerpRule()]) saveInstrumentSpec(spec);
-  const arbitrageOpportunities = await client.callTool({
-    name: "get_arbitrage_opportunities",
-    arguments: { dataset_id: arbitrationSpec.datasetId },
-  });
-  const opportunities = readPayload(arbitrageOpportunities) as { items: Array<{ grossSpread: string }>; feeBasis: string };
-  if (opportunities.feeBasis !== "not applied") throw new Error("Arbitrage opportunities applied fees that were not supplied.");
-  if (!Array.isArray(opportunities.items)) throw new Error("Arbitrage opportunities are not an array.");
+  for (const spec of [arbitrageSpotRule(), arbitragePerpRule()]) {
+    const publication = readArbitragePayload(await client.callTool({ name: "publish_arbitrage_instrument", arguments: { spec } }));
+    const exactRule = readArbitragePayload(await client.callTool({
+      name: "list_arbitrage_instruments", arguments: { instrument_key: spec.key, content_hash: publication.contentHash },
+    }));
+    deepStrictEqual(exactRule.spec, spec, "Arbitrage rule lookup did not return the published revision.");
+  }
 
-  const frozen = await client.callTool({
-    name: "freeze_arbitrage_experiment",
-    arguments: baseArbitrageArguments(arbitrationSpec.datasetId),
-  });
-  const frozenSpec = readPayload(frozen) as { spec: { specId: string } };
-  const run = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
-  const runReport = readPayload(run) as { report: { runId: string; outcomeId: string; pnl: { reconciled: boolean; netPnl: string | null } } };
-  if (!runReport.report.pnl.reconciled) throw new Error("Arbitrage run report is not reconciled.");
-  const rerun = await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } });
-  const rerunReport = readPayload(rerun) as { report: { outcomeId: string } };
-  if (rerunReport.report.outcomeId !== runReport.report.outcomeId) throw new Error("Arbitrage replay produced a different outcome.");
-  const listedRuns = await client.callTool({ name: "list_arbitrage_runs", arguments: {} });
-  if (!Array.isArray((readPayload(listedRuns) as { runs: unknown[] }).runs)) throw new Error("Arbitrage run listing is not an array.");
+  const opportunities = readArbitragePayload(await client.callTool({ name: "get_arbitrage_opportunities", arguments: { dataset_id: datasetId } })) as {
+    items: Array<{ grossSpread: string }>; feeBasis: string;
+  };
+  if (opportunities.feeBasis !== "not applied" || opportunities.items[0]?.grossSpread !== "1") {
+    throw new Error("Arbitrage opportunity did not preserve the recorded, fee-free cross-venue spread.");
+  }
+  expectArbitrageFailure(await client.callTool({
+    name: "get_arbitrage_opportunities", arguments: { dataset_id: datasetId, buy_taker_fee: "0.001" },
+  }), "ARBITRAGE_VALIDATION_FAILED");
+  const missingDataset = expectArbitrageFailure(await client.callTool({
+    name: "get_arbitrage_opportunities", arguments: { dataset_id: `sha256:${"0".repeat(64)}` },
+  }), "ARBITRAGE_DATASET_NOT_FOUND");
+  if (missingDataset.message.includes(dataDirectory)) throw new Error("MCP dataset failure exposed its storage location.");
+
+  const draft = { ...baseArbitrageArguments(datasetId), sample: { start_at: SAMPLE_START, end_at: SAMPLE_END } };
+  const freezeCall = { name: "freeze_arbitrage_experiment", arguments: draft };
+  for (const invalid of [
+    { ...draft, unknown: true },
+    { ...draft, sample: { ...draft.sample, unknown: true } },
+    { ...draft, execution: { ...draft.execution, unknown: true } },
+  ]) {
+    if (!(await client.callTool({ name: freezeCall.name, arguments: invalid })).isError) throw new Error("MCP accepted an unknown experiment input.");
+  }
+  const frozenSpec = readArbitragePayload(await client.callTool(freezeCall)) as { spec: ExperimentSpec };
+  deepStrictEqual(frozenSpec.spec.sample, { startAt: SAMPLE_START, endAt: SAMPLE_END });
+  const duplicate = readArbitragePayload(await client.callTool({
+    name: freezeCall.name, arguments: { ...draft, sample: { startAt: SAMPLE_START, endAt: SAMPLE_END } },
+  }));
+  deepStrictEqual(duplicate, frozenSpec, "Freezing the same effective draft published a duplicate spec.");
+  const wholeDataset = readArbitragePayload(await client.callTool({
+    name: freezeCall.name, arguments: { ...baseArbitrageArguments(datasetId), sample: null },
+  })) as { spec: ExperimentSpec };
+  deepStrictEqual(wholeDataset.spec.sample, importedDataset.range);
+  deepStrictEqual(readArbitragePayload(await client.callTool({ name: freezeCall.name, arguments: baseArbitrageArguments(datasetId) })), wholeDataset);
+  const specId = frozenSpec.spec.specId;
+  const readExperimentCall = { name: "get_arbitrage_experiment", arguments: { spec_id: specId } };
+  deepStrictEqual(readArbitragePayload(await client.callTool(readExperimentCall)), frozenSpec);
+  expectArbitrageFailure(await client.callTool({ name: readExperimentCall.name, arguments: { spec_id: "unknown-spec" } }), "ARBITRAGE_SPEC_NOT_FOUND");
+
+  const pause = readArbitragePayload(await client.callTool({
+    name: "run_arbitrage_experiment", arguments: { spec_id: specId, stop_after_events: 2, checkpoint_every: 1 },
+  }));
+  if (pause.status !== "paused" || pause.specId !== specId || pause.runId !== specId || pause.eventCursor !== "1" || pause.appliedEvents !== 2 ||
+      typeof pause.nextAction !== "string" || !pause.nextAction.includes("resume: true")) {
+    throw new Error("MCP did not return a resumable pause as structured success.");
+  }
+  const readRunCall = { name: "get_arbitrage_run", arguments: { run_id: specId } };
+  const pausedRun = readArbitragePayload(await client.callTool(readRunCall));
+  if (pausedRun.status !== "paused" || pausedRun.eventCursor !== pause.eventCursor || pausedRun.runId !== pause.runId) {
+    throw new Error("Default arbitrage run lookup did not discover its persisted checkpoint.");
+  }
+  const oldCheckpoint = readArbitragePayload(await client.callTool({ ...readRunCall, arguments: { ...readRunCall.arguments, checkpoint: true } }));
+  deepStrictEqual(oldCheckpoint.checkpoint, pausedRun.checkpoint);
+  if (!oldCheckpoint.checkpoint) throw new Error("Explicit legacy checkpoint lookup did not return the saved checkpoint.");
+
+  await client.close();
+  client = new Client(clientInfo);
+  await client.connect(createTransport());
+
+  const resumeCall = { name: "run_arbitrage_experiment", arguments: { spec_id: specId, resume: true } };
+  const resumed = readArbitragePayload(await client.callTool(resumeCall)) as { status: string; report: RunReport };
+  const runReport = resumed.report;
+  if (resumed.status !== "completed" || !runReport.pnl.reconciled || runReport.pnl.netPnl !== "0.8995" || !runReport.risk.exposureByUnderlying?.BTC) {
+    throw new Error("Scoped arbitrage run omitted inclusive sample evidence or BTC risk.");
+  }
+  deepStrictEqual(runReport.evidence.funding, "missing", "A held perp with no funding records must retain missing evidence.");
+  deepStrictEqual(readArbitragePayload(await client.callTool(resumeCall)), resumed, "Repeated resume changed the saved report.");
+  const rerun = readArbitragePayload(await client.callTool({ name: "run_arbitrage_experiment", arguments: { spec_id: specId } })) as { report: RunReport };
+  deepStrictEqual(rerun.report.outcomeId, runReport.outcomeId, "Arbitrage replay produced a different outcome.");
+  const listedRuns = readArbitragePayload(await client.callTool({ name: "list_arbitrage_runs", arguments: {} })) as { runs: Array<{ runId: string; hasReport: boolean }> };
+  if (!listedRuns.runs.some((run) => run.runId === runReport.runId && run.hasReport)) throw new Error("Arbitrage runs omitted the completed report.");
+
+  const defaultRun = readArbitragePayload(await client.callTool(readRunCall));
+  deepStrictEqual(defaultRun, { report: runReport, status: "completed" });
+  expectArbitrageFailure(await client.callTool({ name: readRunCall.name, arguments: { run_id: "unknown-run" } }), "ARBITRAGE_RUN_NOT_FOUND");
+  const firstFillCall = { ...readRunCall, arguments: { ...readRunCall.arguments, include_fills: true, fill_limit: 1 } };
+  type FillPage = { fills: { items: Array<FillRecord & { sequence: number }>; nextCursor: number | null } };
+  const firstFills = (readArbitragePayload(await client.callTool(firstFillCall)) as FillPage).fills;
+  const firstFill = firstFills.items[0];
+  if (firstFills.items.length !== 1 || firstFills.nextCursor === null || firstFill?.sourceEventId !== "a1" || firstFill.quantity !== "1") {
+    throw new Error("MCP fill page must include the spot fill and its recorded source event.");
+  }
+  const secondFills = (readArbitragePayload(await client.callTool({
+    ...firstFillCall, arguments: { ...firstFillCall.arguments, fill_cursor: firstFills.nextCursor },
+  })) as FillPage).fills;
+  const secondFill = secondFills.items[0];
+  if (secondFills.items.length !== 1 || secondFills.nextCursor !== null || secondFill?.sourceEventId !== "a2" || secondFill.quantity !== "100" ||
+      secondFill.sequence <= firstFill.sequence) {
+    throw new Error("MCP fill pagination must return the next actual contract fill once.");
+  }
+  if (!(await client.callTool({ ...firstFillCall, arguments: { ...firstFillCall.arguments, fill_limit: 201 } })).isError) {
+    throw new Error("MCP accepted an unbounded fill page.");
+  }
 
   const stressCall = {
     name: "run_arbitrage_stress",
-    arguments: { spec_id: frozenSpec.spec.specId, scenario: { label: "Higher taker fee", taker_fee_rate: "0.001" } },
+    arguments: { spec_id: specId, scenario: { label: "Higher taker fee", taker_fee_rate: "0.001" } },
   };
-  const { stress } = readPayload(await client.callTool(stressCall)) as { stress: ArbitrageStressResult };
-  const baselineNetPnl = runReport.report.pnl.netPnl;
+  const { stress } = readArbitragePayload(await client.callTool(stressCall)) as { stress: ArbitrageStressResult };
+  const baselineNetPnl = runReport.pnl.netPnl;
   const stressedNetPnl = stress.outcome.netPnl;
   if (
     stress.scenario.takerFeeRate !== "0.001" || !stress.outcome.reconciled
@@ -174,23 +294,47 @@ try {
   ) {
     throw new Error("The taker fee stress must lower reconciled net PnL on the recorded fixture.");
   }
-  if (stress.outcome.specId === frozenSpec.spec.specId || stress.outcome.runId === runReport.report.runId || stress.outcome.outcomeId === runReport.report.outcomeId) {
+  if (stress.outcome.specId === specId || stress.outcome.runId === runReport.runId || stress.outcome.outcomeId === runReport.outcomeId) {
     throw new Error("The stress scenario must have its own saved spec, run and outcome identity.");
   }
-  const { experiments } = readPayload(await client.callTool({ name: "list_arbitrage_experiments", arguments: {} })) as {
+  const { experiments } = readArbitragePayload(await client.callTool({ name: "list_arbitrage_experiments", arguments: {} })) as {
     experiments: Array<{ specId: string; parentSpecId: string | null; datasetId: string }>;
   };
   const childSpec = experiments.find((experiment) => experiment.specId === stress.outcome.specId);
-  if (childSpec?.parentSpecId !== frozenSpec.spec.specId || childSpec.datasetId !== arbitrationSpec.datasetId) {
+  if (childSpec?.parentSpecId !== specId || childSpec.datasetId !== datasetId) {
     throw new Error("The frozen stress child did not retain its baseline and recorded dataset.");
   }
 
+  const { stress: noLiquidity } = readArbitragePayload(await client.callTool({
+    name: stressCall.name, arguments: { spec_id: specId, scenario: { label: "No recorded liquidity available", book_liquidity_fraction: "0" } },
+  })) as { stress: ArbitrageStressResult };
+  if (stress.outcome.executionSummary.fillState !== "filled" || noLiquidity.outcome.executionSummary.fillState !== "no-fills" ||
+      noLiquidity.outcome.executionSummary.legs.some((leg) => leg.filled !== "0")) {
+    throw new Error("Saved stress must distinguish filled legs from a no-fill outcome.");
+  }
+  deepStrictEqual(noLiquidity.outcome.evidence.funding, "not-applicable", "A stress run with no perp position has no funding obligation.");
+  const stressPageCall = { name: "get_arbitrage_stress", arguments: { spec_id: specId, limit: 1 } };
+  const { comparison: firstPage } = readArbitragePayload(await client.callTool(stressPageCall)) as { comparison: ArbitrageStressComparison };
+  if (firstPage.scenarios.length !== 1 || firstPage.nextCursor === null) throw new Error("MCP omitted the next stress page.");
+  const { comparison: secondPage } = readArbitragePayload(await client.callTool({
+    ...stressPageCall, arguments: { ...stressPageCall.arguments, cursor: firstPage.nextCursor },
+  })) as { comparison: ArbitrageStressComparison };
+  const secondScenario = secondPage.scenarios[0];
+  if (secondPage.scenarios.length !== 1 || secondPage.nextCursor !== null || !secondScenario ||
+      secondScenario.outcome.specId === firstPage.scenarios[0]?.outcome.specId) {
+    throw new Error("MCP stress pagination repeated or skipped saved scenarios.");
+  }
+  const exactReadCall = { ...stressPageCall, arguments: { ...stressPageCall.arguments, spec_id: secondScenario.outcome.specId } };
+  const { comparison: exactComparison } = readArbitragePayload(await client.callTool(exactReadCall)) as { comparison: ArbitrageStressComparison };
+  deepStrictEqual(exactComparison.scenarios, firstPage.scenarios);
+  deepStrictEqual(exactComparison.selectedScenario, secondScenario, "MCP exact stress lookup lost the selected child outside the page.");
+
   const stressReadCall = { name: "get_arbitrage_stress", arguments: { spec_id: stress.outcome.specId } };
-  const { comparison } = readPayload(await client.callTool(stressReadCall)) as { comparison: ArbitrageStressComparison };
-  const savedScenario = comparison.scenarios.find(({ outcome }) => outcome.specId === stress.outcome.specId);
+  const { comparison } = readArbitragePayload(await client.callTool(stressReadCall)) as { comparison: ArbitrageStressComparison };
+  const savedScenario = comparison.selectedScenario;
   if (
-    comparison.datasetId !== arbitrationSpec.datasetId || comparison.baseline.specId !== frozenSpec.spec.specId
-    || comparison.baseline.outcomeId !== runReport.report.outcomeId || comparison.baseline.netPnl !== baselineNetPnl
+    comparison.datasetId !== datasetId || comparison.baseline.specId !== specId
+    || comparison.baseline.outcomeId !== runReport.outcomeId || comparison.baseline.netPnl !== baselineNetPnl
     || comparison.execution.takerFeeRate !== "0.0005"
   ) {
     throw new Error("Reading a saved stress child must resolve its original baseline and assumptions.");
@@ -342,6 +486,15 @@ try {
   if (!derivativeInstruments?.length || derivativeInstruments[0]?.kind !== "perpetual" || derivativeInstruments[0]?.source !== "fixture") throw new Error("MCP derivatives fixtures must be explicit and retain native product identity.");
   const derivativeMarket = readPayload(await client.callTool({ name: "get_derivative_market", arguments: { instrument_id: derivativeInstruments[0]!.id } }));
   if ((derivativeMarket.quote as { instrumentId: string }).instrumentId !== derivativeInstruments[0]!.id) throw new Error("MCP derivative quote does not match its product.");
+  const captureCall = { name: "capture_arbitrage_dataset", arguments: { derivative_instrument_id: derivativeInstruments[0]!.id, max_events: 2, max_duration_ms: 2_000 } };
+  const capture = readArbitragePayload(await client.callTool(captureCall)) as { manifest: EventDatasetManifest; events: number; stoppedBy: string };
+  if (capture.events !== 2 || capture.stoppedBy !== "budget-events" || capture.manifest.coverage.hasDepth) {
+    throw new Error("Explicit derivative fixture capture did not honor its event budget and quote-only coverage.");
+  }
+  deepStrictEqual(capture.manifest.provenance, ["test-fixture"]);
+  expectArbitrageFailure(await client.callTool({
+    ...captureCall, arguments: { ...captureCall.arguments, derivative_instrument_id: "okx:perpetual:UNKNOWN-FIXTURE" },
+  }), "ARBITRAGE_CAPTURE_ERROR");
   const seedBar = { timestamp: 60_000, open: 100, high: 105, low: 95, close: 100, volume: 10 };
   const session: ReplaySession = { id: "mcp-smoke-replay", exchange: "binance", symbol: "BTC/USDT", timeframe: "1m", startAt: 120_000, cursor: 60_000, bars: [seedBar], status: "active", createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };
   createConfiguredReplaySession(session, { id: "binance:spot:BTCUSDT", venue: "binance", nativeId: "BTCUSDT", symbol: session.symbol, base: "BTC", quote: "USDT", marketType: "spot" }, { initialCapital: 25_000, feeRate: 0.002, slippageRate: 0.001 });
@@ -373,26 +526,25 @@ try {
     { name: "get_research_sweep", arguments: { sweep_id: "hidden" } },
     { name: "list_experiments", arguments: {} },
     { name: "get_backtest_result", arguments: { result_id: "hidden" } },
-    { name: "list_arbitrage_datasets", arguments: {} },
-    { name: "get_arbitrage_opportunities", arguments: { dataset_id: arbitrationSpec.datasetId } },
-    { name: "list_arbitrage_experiments", arguments: {} },
-    { name: "freeze_arbitrage_experiment", arguments: baseArbitrageArguments(arbitrationSpec.datasetId) },
-    { name: "run_arbitrage_experiment", arguments: { spec_id: frozenSpec.spec.specId } },
-    { name: "get_arbitrage_run", arguments: { run_id: frozenSpec.spec.specId } },
-    { name: "get_arbitrage_run", arguments: { run_id: frozenSpec.spec.specId, checkpoint: true } },
-    { name: "list_arbitrage_runs", arguments: {} },
     { name: "prepare_order", arguments: { symbol: session.symbol, side: "buy", quantity: 1 } },
     { name: "prepare_order", arguments: { symbol: session.symbol, side: "buy", quantity: 1, mode: "live" } },
   ];
   for (const call of blocked) {
     if (!(await client.callTool(call)).isError) throw new Error(`MCP Replay/live boundary failed for ${call.name}.`);
   }
-  for (const call of [stressCall, stressReadCall]) {
-    const blockedStress = await client.callTool(call);
-    const message = blockedStress.content.find((item) => item.type === "text");
-    if (!blockedStress.isError || message?.type !== "text" || !message.text.includes("Replay")) {
-      throw new Error(`MCP did not refuse ${call.name} during Replay.`);
-    }
+  const arbitrageBlocked = [
+    { name: "list_arbitrage_datasets", arguments: {} },
+    { name: "get_arbitrage_opportunities", arguments: { dataset_id: datasetId } },
+    { name: "list_arbitrage_experiments", arguments: {} },
+    { name: "list_arbitrage_runs", arguments: {} },
+    { name: "list_arbitrage_instruments", arguments: {} },
+    { name: "publish_arbitrage_instrument", arguments: { spec: arbitrageSpotRule() } },
+    { ...readRunCall, arguments: { ...readRunCall.arguments, checkpoint: true } },
+    readDatasetCall, readExperimentCall, readRunCall, firstFillCall, freezeCall, resumeCall, importCall, captureCall, stressCall, stressReadCall,
+  ];
+  for (const call of arbitrageBlocked) {
+    const failure = expectArbitrageFailure(await client.callTool(call), "ARBITRAGE_REPLAY_BLOCKED");
+    if (!failure.retryable || !failure.nextAction.includes("Replay")) throw new Error(`MCP did not explain how to unblock ${call.name}.`);
   }
   const blockedSweep = await client.callTool({ name: "get_research_sweep", arguments: { sweep_id: "hidden" } });
   const blockedSweepText = blockedSweep.content.find((item) => item.type === "text");
@@ -408,7 +560,7 @@ try {
     status: "ok",
     transport: "official SDK stdio client",
     toolCount: names.length,
-    invocations: ["get_workspace_context", "research_question prompt", "agent-guide resource", "list_strategies", "create_strategy", "get_strategy", "get_portfolio", "get_market_data", "run_research_sweep", "rerun_backtest", "rerun_backtest_sweep", "get_research_sweep", "list_experiments", "get_backtest_result", "run_arbitrage_stress", "get_arbitrage_stress", "prepare_order"],
+    invocations: ["workspace context", "research prompt and agent guide", "strategy drafts", "market data and portfolios", "bounded research and saved results", "arbitrage import, rule publication and capture", "arbitrage freeze, pause, resume and fill history", "arbitrage stress and pagination", "Paper order preview"],
     replayBoundaries: true,
     isolatedDatabase: true,
   }));

@@ -174,7 +174,9 @@ export const arbitrageExperiments = sqliteTable("arbitrage_experiments", {
   hypothesis: text("hypothesis").notNull(),
   payload: text("payload").notNull(),
   createdAt: text("created_at").notNull(),
-});
+}, (table) => ({
+  parentCreatedAtIdx: index("arbitrage_experiments_parent_created_at_idx").on(table.parentSpecId, table.createdAt, table.specId),
+}));
 
 export const arbitrageRuns = sqliteTable("arbitrage_runs", {
   runId: text("run_id").primaryKey(),
@@ -185,3 +187,15 @@ export const arbitrageRuns = sqliteTable("arbitrage_runs", {
   report: text("report"),
   createdAt: text("created_at").notNull(),
 });
+
+// A marker exists even when the run published zero fills. Historical runs have no marker.
+export const arbitrageRunFillEvidence = sqliteTable("arbitrage_run_fill_evidence", {
+  runId: text("run_id").primaryKey().notNull().references(() => arbitrageRuns.runId),
+  digest: text("digest").notNull(),
+});
+
+export const arbitrageRunFills = sqliteTable("arbitrage_run_fills", {
+  runId: text("run_id").notNull().references(() => arbitrageRuns.runId),
+  sequence: integer("sequence").notNull(),
+  payload: text("payload").notNull(),
+}, (table) => ({ pk: primaryKey({ columns: [table.runId, table.sequence] }) }));

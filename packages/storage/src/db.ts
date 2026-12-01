@@ -131,11 +131,19 @@ function migrateSchema(sqlite: Database.Database): void {
       payload TEXT NOT NULL, created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS arbitrage_experiments_created_at_idx ON arbitrage_experiments(created_at DESC);
+    CREATE INDEX IF NOT EXISTS arbitrage_experiments_parent_created_at_idx ON arbitrage_experiments(parent_spec_id, created_at, spec_id);
     CREATE TABLE IF NOT EXISTS arbitrage_runs (
       run_id TEXT PRIMARY KEY, spec_id TEXT NOT NULL, outcome_id TEXT NOT NULL, status TEXT NOT NULL,
       checkpoint TEXT, report TEXT, created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS arbitrage_runs_spec_idx ON arbitrage_runs(spec_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS arbitrage_run_fill_evidence (
+      run_id TEXT PRIMARY KEY NOT NULL REFERENCES arbitrage_runs(run_id), digest TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS arbitrage_run_fills (
+      run_id TEXT NOT NULL REFERENCES arbitrage_runs(run_id), sequence INTEGER NOT NULL, payload TEXT NOT NULL,
+      PRIMARY KEY(run_id, sequence)
+    ) WITHOUT ROWID;
   `);
   sqlite.exec("CREATE TABLE IF NOT EXISTS derivatives_accounts (id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
   const ordersTable = sqlite.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'derivatives_orders'").get();

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { DerivativeInstrument, DerivativeQuote } from "@newbeing/market-data/derivatives";
-import { closeDatabaseForTests, listEventDatasets, loadEventDataset } from "@newbeing/storage";
+import { DEFAULT_WORKSPACE_STATE } from "@newbeing/core";
+import { closeDatabaseForTests, listEventDatasets, loadEventDataset, saveWorkspaceState } from "@newbeing/storage";
 import { POST } from "../src/app/api/arbitrage/capture/route.js";
 
 const market = vi.hoisted(() => ({ spotInstrument: vi.fn(), book: vi.fn(), spotFixture: vi.fn(), sourceLabel: vi.fn(), derivativeInstrument: vi.fn(), quote: vi.fn() }));
@@ -86,6 +87,23 @@ describe("arbitrage capture HTTP boundary", () => {
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ error: "Book source offline.", stoppedBy: "error" });
     expect(listEventDatasets()).toEqual([]);
+  });
+
+  it("returns the verified prefix when the second provider fails", async () => {
+    market.quote.mockRejectedValue(new Error("Derivative source offline."));
+    const response = await post({ spotSymbol: "BTC/USDT", derivativeInstrumentId: fixtureInstrument.id });
+    expect(response.status).toBe(502);
+    const result = await response.json();
+    expect(result).toMatchObject({ events: 1, source: "Deterministic test fixture", stoppedBy: "error", error: "Derivative source offline." });
+    expect(loadEventDataset(result.manifest.datasetId).events).toMatchObject([{ kind: "book-snapshot", provenance: "test-fixture" }]);
+  });
+
+  it("blocks a capture before either instrument metadata read in Replay", async () => {
+    saveWorkspaceState({ ...DEFAULT_WORKSPACE_STATE, activeWorkspace: "replay", activeReplayId: "fixture-replay" });
+    const response = await post({ spotSymbol: "BTC/USDT", derivativeInstrumentId: fixtureInstrument.id });
+    expect(response.status).toBe(409);
+    expect(market.derivativeInstrument).not.toHaveBeenCalled();
+    expect(market.spotInstrument).not.toHaveBeenCalled();
   });
 
   it("honors a cancelled request while its first metadata read is pending", async () => {

@@ -1,8 +1,9 @@
 import { Decimal } from "decimal.js";
 import { canonicalJson } from "../canonical.js";
-import { ARB_PRECISION, arbDecimal, arbString, executionFillCosts, ArbitrageValidationError, type ParsedExecutionRates } from "./math.js";
+import { ARB_PRECISION, arbDecimal, arbPositive, arbString, executionFillCosts, ArbitrageValidationError, type ParsedExecutionRates } from "./math.js";
+import { FundingJournal } from "./funding.js";
 import type {
-  AccountLedger, BookLevel, EventDatasetManifest, ExperimentSpec, InstrumentSpecVersion,
+  AccountLedger, BookLevel, EventDatasetManifest, EvidenceState, ExperimentSpec, InstrumentSpecVersion,
   LegExecutionReport, MarketEvent, MarkoutSample, PnlReconciliation, Provenance,
   RunCheckpoint, RunReport, VenueId,
 } from "./types.js";
@@ -12,13 +13,29 @@ export const ZERO = new D(0);
 
 export const ARBITRAGE_ENGINE_VERSION = "newbeing-arbitrage/0.1.0";
 export const FUNDING_MODEL = "recorded-funding-settlements/v1";
-export const MATCHING_MODEL = "event-book-queue/v1";
+export const MATCHING_MODEL = "event-book-queue/v2";
 export const NORMALIZATION_MODEL = "instrument-spec-multiplier/v1";
 export const FEE_MODEL = "explicit-maker-taker/v1";
 
-interface EngineBookLevel { price: Decimal; quantity: Decimal; observedQuantity: Decimal }
+interface EngineBookLevel { price: Decimal; quantity: Decimal; observedQuantity: Decimal; sourceEventId: string }
 interface EngineBook { bids: EngineBookLevel[]; asks: EngineBookLevel[] }
-interface EngineQuote { bid: Decimal | null; ask: Decimal | null }
+interface EngineQuote { bid: Decimal | null; ask: Decimal | null; sourceEventId: string }
+
+interface Exposure {
+  net: Decimal;
+  gross: Decimal;
+  buys: Decimal;
+  sells: Decimal;
+}
+
+interface UnderlyingRisk {
+  maxGrossExposure: Decimal;
+  maxUnhedgedExposure: Decimal;
+  maxPotentialExposure: Decimal;
+  nakedTimeMs: number;
+  unhedgedSince: number | null;
+  lastFlatAt: number | null;
+}
 
 interface WorkingOrder {
   clientOrderId: string;
@@ -79,6 +96,8 @@ export interface FillRecord {
   liquidity: "maker" | "taker";
   at: number;
   reason: "book" | "trade" | "quote" | "remediation";
+  /** Recorded market input used by the fill, when known. */
+  sourceEventId?: string;
 }
 
 export interface EngineState {
@@ -97,7 +116,6 @@ export interface EngineState {
   tradesSeen: Set<string>;
   settlementApplied: Set<string>;
   provenance: Set<Provenance>;
-  unhedgedSince: number | null;
   maxUnhedgedExposure: Decimal;
   maxNakedTimeMs: number;
   breaches: Set<string>;
@@ -122,18 +140,30 @@ export class ArbitrageEngine {
   readonly state: EngineState;
   private readonly instruments: Readonly<Record<string, InstrumentSpecVersion>>;
   private readonly manifest: EventDatasetManifest | undefined;
-  private readonly legQuantities = new Map<string, Decimal>();
+  private readonly legTerms = new Map<string, { quantity: Decimal; limitPrice: Decimal | null }>();
   private readonly fillSteps = new Map<string, Decimal>();
   private readonly multipliers = new Map<string, Decimal>();
   private readonly executionRates: ParsedExecutionRates;
   private readonly bookLiquidityFraction: Decimal | undefined;
-  private exposureLimit: Decimal | undefined;
-  private exposure: Decimal | undefined;
+  private readonly depthShare: Decimal;
+  private readonly remediationPriceLimit: Decimal | null;
+  private readonly exposureLimit: Decimal;
+  private readonly underlyingRisk = new Map<string, UnderlyingRisk>();
+  private readonly activeNaked = new Set<UnderlyingRisk>();
+  private exposureDirty = true;
+  private readonly markEventIds = new Map<string, string>();
+  private readonly funding = new Map<string, FundingJournal>();
 
   constructor(input: EngineInput) {
     this.instruments = input.instruments;
     this.manifest = input.manifest;
     const { spec } = input;
+    const { policy } = spec.basket;
+    this.exposureLimit = arbDecimal(policy.maxUnhedgedExposure, "max unhedged exposure");
+    if (this.exposureLimit.lt(0)) throw new ArbitrageValidationError("Max unhedged exposure must be nonnegative.");
+    this.remediationPriceLimit = policy.remediationPriceLimit === null ? null : arbPositive(policy.remediationPriceLimit, "remediation price limit");
+    this.depthShare = arbDecimal(spec.execution.depthShare ?? "0", "depth share");
+    if (this.depthShare.lt(0) || this.depthShare.gt(1)) throw new ArbitrageValidationError("Depth share must be between 0 and 1.");
     const configuredFraction = spec.execution.bookLiquidityFraction;
     if (configuredFraction !== undefined) {
       const fraction = arbDecimal(configuredFraction, "book liquidity fraction");
@@ -151,7 +181,7 @@ export class ArbitrageEngine {
         venue: allocation.venue,
         account: allocation.account,
         currency: allocation.currency,
-        cash: arbDecimal(allocation.amount, "initial capital"),
+        cash: arbPositive(allocation.amount, "initial capital"),
         reserved: ZERO, realized: ZERO, fees: ZERO, funding: ZERO, borrowFees: ZERO,
         positions: new Map(),
         margin: null,
@@ -164,8 +194,7 @@ export class ArbitrageEngine {
       fundingApplied: new Set(),
       tradesSeen: new Set(),
       settlementApplied: new Set(),
-      provenance: new Set(input.events.map((event) => event.provenance)),
-      unhedgedSince: null,
+      provenance: new Set(),
       maxUnhedgedExposure: ZERO,
       maxNakedTimeMs: 0,
       breaches: new Set(),
@@ -178,6 +207,24 @@ export class ArbitrageEngine {
 
   private validate(): ParsedExecutionRates {
     const { spec } = this.state;
+    const { policy } = spec.basket;
+    const { startAt, endAt } = spec.sample;
+    if (!Number.isSafeInteger(startAt) || !Number.isSafeInteger(endAt) || startAt < 0 || endAt > 8.64e15 || endAt <= startAt) {
+      throw new ArbitrageValidationError("Sample range must contain a non-empty interval of UTC milliseconds.");
+    }
+    for (const [label, delay] of [["Order delay", spec.execution.orderDelayMs], ["Cancel delay", spec.execution.cancelDelayMs]] as const) {
+      if (!Number.isSafeInteger(delay) || delay < 0 || !Number.isSafeInteger(endAt + delay)) {
+        throw new ArbitrageValidationError(`${label} must be a nonnegative integer within the supported time range.`);
+      }
+    }
+    if (!Number.isSafeInteger(policy.maxNakedTimeMs) || policy.maxNakedTimeMs < 0) {
+      throw new ArbitrageValidationError("Max naked time must be a nonnegative integer in milliseconds.");
+    }
+    if (policy.exitPriceLimit !== null) arbPositive(policy.exitPriceLimit, "exit price limit");
+    if (new Set(spec.capital.map((allocation) => allocation.account)).size !== spec.capital.length) {
+      throw new ArbitrageValidationError("Capital account IDs must be unique.");
+    }
+    for (const condition of spec.falsification) arbDecimal(condition.threshold, "falsification threshold");
     // A spec normally carries its instrument references. When the caller supplies the
     // bound instruments directly (tests, in-memory replay), derive the references from
     // those and require every leg to resolve; nothing is invented either way.
@@ -194,29 +241,35 @@ export class ArbitrageEngine {
     if (spec.basket.legs.length < 2) throw new ArbitrageValidationError("A basket needs at least two legs; a single leg is not an arbitrage.");
     const lotRules = new Map<string, { minimum: Decimal; step: Decimal }>();
     for (const leg of spec.basket.legs) {
-      if (this.legQuantities.has(leg.clientOrderId)) throw new ArbitrageValidationError("Basket leg IDs must be unique.");
+      if (this.legTerms.has(leg.clientOrderId)) throw new ArbitrageValidationError("Basket leg IDs must be unique.");
       const instrument = this.instruments[leg.instrumentKey];
       if (!instrument) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} references an unknown instrument.`);
-      if (instrument.venue !== this.account(leg.account)?.venue) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} trades in an account at another venue; cross-venue settlement is never assumed.`);
-      const account = this.state.accounts.find((entry) => entry.account === leg.account);
+      const account = this.account(leg.account);
       if (!account) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} trades in an account with no declared capital.`);
+      if (instrument.venue !== account.venue) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} trades in an account at another venue; cross-venue settlement is never assumed.`);
       if (account.currency !== instrument.settlementCurrency) throw new ArbitrageValidationError(`Account ${leg.account} holds ${account.currency} but ${instrument.key} settles in ${instrument.settlementCurrency}; no FX is assumed.`);
       if (leg.orderType === "limit" && leg.limitPrice === null) throw new ArbitrageValidationError(`Limit leg ${leg.clientOrderId} needs a limit price.`);
       if (leg.postOnly && leg.orderType !== "limit") throw new ArbitrageValidationError("Post-only requires a limit order.");
-      const size = arbDecimal(leg.quantity, "leg quantity");
+      const quantity = arbPositive(leg.quantity, "leg quantity");
+      const limitPrice = leg.limitPrice === null ? null : arbPositive(leg.limitPrice, "limit price");
       // Lot rules are part of the instrument, not the strategy: a size below the
       // venue minimum cannot be placed, so freezing it is an input error.
       const rules = lotRules.get(leg.instrumentKey);
       const minimum = rules?.minimum ?? arbDecimal(instrument.minimumQuantity, "minimum quantity");
-      if (size.lt(minimum)) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} requests ${leg.quantity} but ${instrument.key} trades in increments of at least ${instrument.minimumQuantity}.`);
+      if (quantity.lt(minimum)) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} requests ${leg.quantity} but ${instrument.key} trades in increments of at least ${instrument.minimumQuantity}.`);
       const step = rules?.step ?? arbDecimal(instrument.quantityStep, "quantity step");
       const zeroStep = step.isZero();
-      if (!zeroStep && !size.mod(step).isZero()) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} is not a multiple of ${instrument.key}'s quantity step ${instrument.quantityStep}.`);
+      if (!zeroStep && !quantity.mod(step).isZero()) throw new ArbitrageValidationError(`Leg ${leg.clientOrderId} is not a multiple of ${instrument.key}'s quantity step ${instrument.quantityStep}.`);
       if (!rules) {
+        if (minimum.lt(0) || step.lt(0)) throw new ArbitrageValidationError(`Instrument ${instrument.key} has negative lot rules.`);
+        this.multiplier(instrument.key);
+        if (instrument.marketType === "perpetual" || instrument.marketType === "future") {
+          this.funding.set(instrument.key, new FundingJournal(ZERO));
+        }
         lotRules.set(leg.instrumentKey, { minimum, step });
         this.fillSteps.set(leg.instrumentKey, zeroStep ? SMALLEST_FILL_STEP : step);
       }
-      this.legQuantities.set(leg.clientOrderId, size);
+      this.legTerms.set(leg.clientOrderId, { quantity, limitPrice });
     }
     const currencies = new Set(spec.capital.map((allocation) => allocation.currency));
     if (currencies.size > 1 && spec.evidence.fx !== "observed") {
@@ -230,7 +283,9 @@ export class ArbitrageEngine {
       takerFeeRate: arbDecimal(spec.execution.takerFeeRate, "taker fee"),
       slippageRate: arbDecimal(spec.execution.slippageRate, "slippage"),
     };
-    if (spec.sample.endAt <= spec.sample.startAt) throw new ArbitrageValidationError("Sample range must be non-empty.");
+    for (const [label, rate] of [["Maker fee", rates.makerFeeRate], ["Taker fee", rates.takerFeeRate], ["Slippage rate", rates.slippageRate]] as const) {
+      if (rate.lt(0) || rate.gt(0.1)) throw new ArbitrageValidationError(`${label} must be within [0, 0.1].`);
+    }
     return rates;
   }
 
@@ -247,7 +302,7 @@ export class ArbitrageEngine {
   private multiplier(instrumentKey: string): Decimal {
     const cached = this.multipliers.get(instrumentKey);
     if (cached !== undefined) return cached;
-    const multiplier = arbDecimal(this.instrument(instrumentKey).contractMultiplier, "multiplier");
+    const multiplier = arbPositive(this.instrument(instrumentKey).contractMultiplier, "multiplier");
     this.multipliers.set(instrumentKey, multiplier);
     return multiplier;
   }
@@ -255,8 +310,7 @@ export class ArbitrageEngine {
   submitBasket(at: number): void {
     const { spec } = this.state;
     for (const leg of spec.basket.legs) {
-      const quantity = this.legQuantities.get(leg.clientOrderId)!;
-      const limitPrice = leg.limitPrice === null ? null : arbDecimal(leg.limitPrice, "limit price");
+      const { quantity, limitPrice } = this.legTerms.get(leg.clientOrderId)!;
       const reference = limitPrice ?? this.marketPrice(leg.instrumentKey);
       this.state.orders.push({
         clientOrderId: leg.clientOrderId, account: leg.account, instrumentKey: leg.instrumentKey,
@@ -265,7 +319,6 @@ export class ArbitrageEngine {
         status: "pending", reasons: [], fees: ZERO, lateReports: 0, queueAhead: ZERO,
         activated: false, remediation: false,
       });
-      if (spec.basket.policy.countPendingExposure) this.exposure = undefined;
       // An unconfirmed order already commits capital in its own account, so no other
       // leg can spend it and a failed leg leaves a visible shortfall.
       if (leg.side === "buy") {
@@ -273,6 +326,7 @@ export class ArbitrageEngine {
         account.reserved = account.reserved.plus(reference.times(quantity).times(this.multiplier(leg.instrumentKey)));
       }
     }
+    this.exposureDirty = true;
     this.refreshExposure(at);
   }
 
@@ -300,11 +354,15 @@ export class ArbitrageEngine {
         this.matchTrade(event);
         break;
       case "mark":
-        this.state.marks[event.instrumentKey] = arbDecimal(event.payload.price, "mark");
+      case "index": {
+        const price = arbDecimal(event.payload.price, event.payload.kind);
+        if (event.payload.kind === "mark") {
+          this.state.marks[event.instrumentKey] = price;
+          this.markEventIds.set(event.instrumentKey, event.id);
+        } else this.state.indices[event.instrumentKey] = price;
+        this.funding.get(event.instrumentKey)?.recordPrice(event.observedAt, price);
         break;
-      case "index":
-        this.state.indices[event.instrumentKey] = arbDecimal(event.payload.price, "index");
-        break;
+      }
       case "funding-settlement":
         this.applyFunding(event);
         break;
@@ -327,8 +385,8 @@ export class ArbitrageEngine {
       case "book-snapshot": {
         const previous = this.state.books[instrumentKey];
         this.state.books[instrumentKey] = {
-          bids: this.snapshotLevels(payload.bids, previous?.bids).sort((a, b) => b.price.comparedTo(a.price)),
-          asks: this.snapshotLevels(payload.asks, previous?.asks).sort((a, b) => a.price.comparedTo(b.price)),
+          bids: this.snapshotLevels(payload.bids, event.id, previous?.bids).sort((a, b) => b.price.comparedTo(a.price)),
+          asks: this.snapshotLevels(payload.asks, event.id, previous?.asks).sort((a, b) => a.price.comparedTo(b.price)),
         };
         return true;
       }
@@ -349,9 +407,10 @@ export class ArbitrageEngine {
           else {
             level.quantity = this.availableBookQuantity(quantity, level);
             level.observedQuantity = quantity;
+            level.sourceEventId = event.id;
           }
         } else if (quantity.gt(0)) {
-          side.push({ price, quantity: this.availableBookQuantity(quantity), observedQuantity: quantity });
+          side.push({ price, quantity: this.availableBookQuantity(quantity), observedQuantity: quantity, sourceEventId: event.id });
           side.sort((a, b) => isBid ? b.price.comparedTo(a.price) : a.price.comparedTo(b.price));
         }
         return true;
@@ -360,6 +419,7 @@ export class ArbitrageEngine {
         this.state.quotes[instrumentKey] = {
           bid: payload.bid === null ? null : arbDecimal(payload.bid, "quote bid"),
           ask: payload.ask === null ? null : arbDecimal(payload.ask, "quote ask"),
+          sourceEventId: event.id,
         };
         return true;
       default:
@@ -367,11 +427,11 @@ export class ArbitrageEngine {
     }
   }
 
-  private snapshotLevels(levels: readonly BookLevel[], previous: EngineBookLevel[] | undefined): EngineBookLevel[] {
+  private snapshotLevels(levels: readonly BookLevel[], sourceEventId: string, previous: EngineBookLevel[] | undefined): EngineBookLevel[] {
     if (this.bookLiquidityFraction === undefined) {
       return levels.map((level) => {
         const quantity = arbDecimal(level.quantity, "book quantity");
-        return { price: arbDecimal(level.price, "book price"), quantity, observedQuantity: quantity };
+        return { price: arbDecimal(level.price, "book price"), quantity, observedQuantity: quantity, sourceEventId };
       });
     }
     const previousByPrice = new Map<string, EngineBookLevel>();
@@ -383,7 +443,7 @@ export class ArbitrageEngine {
       const key = price.toString();
       const quantity = this.availableBookQuantity(observedQuantity, previousByPrice.get(key));
       // Each price row is an absolute observation, so repeated prices cannot stack.
-      nextByPrice.set(key, { price, quantity, observedQuantity });
+      nextByPrice.set(key, { price, quantity, observedQuantity, sourceEventId });
     }
     return [...nextByPrice.values()];
   }
@@ -425,7 +485,7 @@ export class ArbitrageEngine {
           }
           if (order.postOnly && this.crossesMarket(order)) {
             order.status = "rejected";
-            if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
+            this.exposureDirty = true;
             order.reasons.push("POST_ONLY_WOULD_CROSS");
             this.releaseReserve(order);
             continue;
@@ -461,10 +521,11 @@ export class ArbitrageEngine {
     const book = this.state.books[order.instrumentKey];
     if (!book) {
       if (this.bookLiquidityFraction !== undefined) return;
-      const price = this.quotePrice(order);
+      const quote = this.state.quotes[order.instrumentKey];
+      const price = order.side === "buy" ? quote?.ask : quote?.bid;
       // Quote-only research models market orders without a recorded size.
-      if (price !== null && order.limitPrice === null) {
-        const filled = this.execute(order, price, order.quantity.minus(order.filled), at, "taker", "quote");
+      if (quote && price != null && order.limitPrice === null) {
+        const filled = this.execute(order, price, order.quantity.minus(order.filled), at, "taker", "quote", quote.sourceEventId);
         if (filled.gt(0)) this.state.breaches.add(`QUOTE_ONLY_FILL:${order.instrumentKey}`);
       }
       return;
@@ -473,7 +534,7 @@ export class ArbitrageEngine {
     for (const level of levels) {
       if (!this.withinLimit(order, level.price)) break;
       if (level.quantity.lte(0)) continue;
-      const filled = this.execute(order, level.price, level.quantity, at, "taker", "book");
+      const filled = this.execute(order, level.price, level.quantity, at, "taker", "book", level.sourceEventId);
       level.quantity = level.quantity.minus(filled);
       if (order.status === "filled" || order.status === "rejected") break;
     }
@@ -484,35 +545,37 @@ export class ArbitrageEngine {
     const tradeKey = JSON.stringify([event.instrumentKey, event.payload.tradeId]);
     if (this.state.tradesSeen.has(tradeKey)) return;
     this.state.tradesSeen.add(tradeKey);
-    const price = arbDecimal(event.payload.price, "trade price");
+    const tradePrice = arbDecimal(event.payload.price, "trade price");
     let remaining = arbDecimal(event.payload.quantity, "trade quantity");
     const model = this.state.spec.execution;
-    const depthShare = model.queueModel === "depth-share" ? remaining.times(arbDecimal(model.depthShare ?? "0", "depth share")) : null;
+    const depthShare = model.queueModel === "depth-share" ? remaining.times(this.depthShare) : null;
     for (const order of this.state.orders) {
       if (remaining.lte(0)) break;
       if (order.instrumentKey !== event.instrumentKey) continue;
       if (order.status !== "pending" && order.status !== "partially-filled") continue;
-      if (!order.activated || order.limitPrice === null || !this.withinLimit(order, price)) continue;
+      const { limitPrice } = order;
+      if (!order.activated || limitPrice === null || !this.withinLimit(order, tradePrice)) continue;
       if (event.payload.aggressor === order.side) continue;
       if (model.queueModel === "trade-through") {
         // A print at the order's limit may have traded against someone ahead in queue.
-        if (price.eq(order.limitPrice)) continue;
+        if (tradePrice.eq(limitPrice)) continue;
       } else if (order.queueAhead.gt(0)) {
         const consumed = D.min(order.queueAhead, remaining);
         remaining = remaining.minus(consumed);
         // Orders at the same resting price advance past the same external liquidity.
         for (const resting of this.state.orders) {
-          if (resting.instrumentKey === order.instrumentKey && resting.side === order.side && resting.limitPrice?.eq(order.limitPrice)) {
+          if (resting.instrumentKey === order.instrumentKey && resting.side === order.side && resting.limitPrice?.eq(limitPrice)) {
             resting.queueAhead = D.max(ZERO, resting.queueAhead.minus(consumed));
           }
         }
       }
       const available = depthShare === null ? remaining : D.min(depthShare, remaining);
-      remaining = remaining.minus(this.execute(order, price, available, event.observedAt, "maker", "trade"));
+      // The public print supplies liquidity. The resting order executes at its own limit.
+      remaining = remaining.minus(this.execute(order, limitPrice, available, event.observedAt, "maker", "trade", event.id));
     }
   }
 
-  private execute(order: WorkingOrder, price: Decimal, available: Decimal, at: number, liquidity: "maker" | "taker", reason: "book" | "trade" | "quote"): Decimal {
+  private execute(order: WorkingOrder, price: Decimal, available: Decimal, at: number, liquidity: "maker" | "taker", reason: "book" | "trade" | "quote", sourceEventId: string): Decimal {
     let quantity = D.min(order.quantity.minus(order.filled), available);
     if (quantity.lte(0)) return ZERO;
     const account = this.account(order.account)!;
@@ -534,7 +597,7 @@ export class ArbitrageEngine {
           this.releaseReserve(order);
           if (order.filled.isZero()) {
             order.status = "rejected";
-            if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
+            this.exposureDirty = true;
           }
           return ZERO;
         }
@@ -577,14 +640,15 @@ export class ArbitrageEngine {
     if (order.filled.eq(order.quantity)) this.releaseReserve(order);
     if (after.isZero()) account.positions.delete(order.instrumentKey);
     else account.positions.set(order.instrumentKey, position);
-    this.exposure = undefined;
+    this.funding.get(order.instrumentKey)?.recordPosition(account.id, at, after.times(position.multiplier));
+    this.exposureDirty = true;
     // A fill that lands after a cancel request but before its effective time is a
     // genuine late report: keep it and count it instead of discarding the fill.
     if (order.cancelRequestedAt !== null && (order.cancelAt === null || at < order.cancelAt)) order.lateReports += 1;
     this.state.fills.push({
       clientOrderId: order.clientOrderId, instrumentKey: order.instrumentKey, account: order.account,
       side: order.side, price: arbString(price), quantity: arbString(quantity), fee: arbString(fee),
-      liquidity, at, reason,
+      liquidity, at, reason, sourceEventId,
     });
     for (const horizonMs of MARKOUT_HORIZONS_MS) {
       this.state.pendingMarkouts.push({ instrumentKey: order.instrumentKey, at, side: order.side, price, baseQuantity, horizonMs });
@@ -608,7 +672,7 @@ export class ArbitrageEngine {
       if (order.cancelAt === null || at < order.cancelAt) continue;
       if (order.status !== "pending" && order.status !== "partially-filled") continue;
       order.status = "cancelled";
-      if (this.state.spec.basket.policy.countPendingExposure) this.exposure = undefined;
+      this.exposureDirty = true;
       order.reasons.push("CANCELLED_AFTER_DELAY");
       this.releaseReserve(order);
     }
@@ -623,7 +687,7 @@ export class ArbitrageEngine {
       if (remaining.lte(0)) continue;
       this.state.breaches.add(`INCOMPLETE_LEG:${order.clientOrderId}`);
       if (policy.failurePolicy === "hold-and-flag") continue;
-      const limit = policy.remediationPriceLimit === null ? null : arbDecimal(policy.remediationPriceLimit, "remediation limit");
+      const limit = this.remediationPriceLimit;
       const closeSide: "buy" | "sell" = policy.failurePolicy === "unwind-unhedged"
         ? order.side === "buy" ? "sell" : "buy"
         : order.side;
@@ -637,67 +701,132 @@ export class ArbitrageEngine {
         reasons: [policy.failurePolicy === "unwind-unhedged" ? "UNWIND" : "REMEDIATION"],
         fees: ZERO, lateReports: 0, queueAhead: ZERO, activated: false, remediation: true,
       });
-      if (policy.countPendingExposure) this.exposure = undefined;
+      this.exposureDirty = true;
     }
+    this.refreshExposure(at);
   }
 
-  private calculateExposure(): Decimal {
-    let total = ZERO;
+  private calculateExposure(): Map<string, Exposure> {
+    const byUnderlying = new Map<string, Exposure>();
+    const exposureFor = (underlying: string): Exposure => {
+      let exposure = byUnderlying.get(underlying);
+      if (exposure === undefined) {
+        exposure = { net: ZERO, gross: ZERO, buys: ZERO, sells: ZERO };
+        byUnderlying.set(underlying, exposure);
+      }
+      return exposure;
+    };
     for (const account of this.state.accounts) {
-      for (const position of account.positions.values()) total = total.plus(position.quantity.times(position.multiplier).abs());
-    }
-    // An unconfirmed order can still become a position, so its full remaining size
-    // counts against the declared exposure envelope before it fills.
-    if (this.state.spec.basket.policy.countPendingExposure) {
-      for (const order of this.state.orders) {
-        if (order.status !== "pending" && order.status !== "partially-filled") continue;
-        total = total.plus(order.quantity.minus(order.filled).times(this.multiplier(order.instrumentKey)));
+      for (const position of account.positions.values()) {
+        const exposure = exposureFor(position.underlying);
+        const baseQuantity = position.quantity.times(position.multiplier);
+        exposure.net = exposure.net.plus(baseQuantity);
+        exposure.gross = exposure.gross.plus(baseQuantity.abs());
       }
     }
-    return total;
+    for (const order of this.state.orders) {
+      if (order.status !== "pending" && order.status !== "partially-filled") continue;
+      const exposure = exposureFor(this.instrument(order.instrumentKey).underlying);
+      const remaining = order.quantity.minus(order.filled).times(this.multiplier(order.instrumentKey));
+      if (order.side === "buy") exposure.buys = exposure.buys.plus(remaining);
+      else exposure.sells = exposure.sells.plus(remaining);
+    }
+    return byUnderlying;
   }
 
   private refreshExposure(at: number): void {
-    const policy = this.state.spec.basket.policy;
-    let total = this.exposure;
-    if (total === undefined) {
-      // Rebuild in account, position and order iteration order to keep Decimal rounding stable.
-      total = this.calculateExposure();
-      this.state.maxUnhedgedExposure = Decimal.max(this.state.maxUnhedgedExposure, total);
-      const limit = this.exposureLimit ??= arbDecimal(policy.maxUnhedgedExposure, "max unhedged exposure");
-      if (total.gt(limit)) this.state.breaches.add(`EXPOSURE_LIMIT:${arbString(total)}`);
-      this.exposure = total;
-    }
-    if (total.isZero()) {
-      if (this.state.unhedgedSince !== null) {
-        this.state.maxNakedTimeMs = Math.max(this.state.maxNakedTimeMs, at - this.state.unhedgedSince);
-        this.state.unhedgedSince = null;
+    if (this.exposureDirty) {
+      const byUnderlying = this.calculateExposure();
+      let maximum = ZERO;
+      const countPending = this.state.spec.basket.policy.countPendingExposure;
+      for (const [underlying, exposure] of byUnderlying) {
+        let risk = this.underlyingRisk.get(underlying);
+        if (risk === undefined) {
+          risk = { maxGrossExposure: ZERO, maxUnhedgedExposure: ZERO, maxPotentialExposure: ZERO, nakedTimeMs: 0, unhedgedSince: null, lastFlatAt: null };
+          this.underlyingRisk.set(underlying, risk);
+        }
+        const unhedged = exposure.net.abs();
+        const potential = D.max(exposure.net.plus(exposure.buys).abs(), exposure.net.minus(exposure.sells).abs());
+        risk.maxGrossExposure = D.max(risk.maxGrossExposure, exposure.gross);
+        risk.maxUnhedgedExposure = D.max(risk.maxUnhedgedExposure, unhedged);
+        risk.maxPotentialExposure = D.max(risk.maxPotentialExposure, potential);
+        this.state.maxUnhedgedExposure = D.max(this.state.maxUnhedgedExposure, unhedged);
+        maximum = D.max(maximum, countPending ? potential : unhedged);
+        if (!unhedged.isZero()) {
+          // A flat intermediate state within the same timestamp does not interrupt exposure.
+          if (!this.activeNaked.has(risk) && risk.lastFlatAt !== at) risk.unhedgedSince = at;
+          this.activeNaked.add(risk);
+        }
       }
-      return;
+      for (const [underlying, risk] of this.underlyingRisk) {
+        if (this.activeNaked.has(risk) && (byUnderlying.get(underlying)?.net ?? ZERO).isZero()) {
+          this.advanceNakedTime(risk, at);
+          risk.lastFlatAt = at;
+          this.activeNaked.delete(risk);
+        }
+      }
+      if (maximum.gt(this.exposureLimit)) this.state.breaches.add(`EXPOSURE_LIMIT:${arbString(maximum)}`);
+      this.exposureDirty = false;
     }
-    if (this.state.unhedgedSince === null) this.state.unhedgedSince = at;
-    const naked = at - this.state.unhedgedSince;
+    for (const risk of this.activeNaked) this.advanceNakedTime(risk, at);
+  }
+
+  private advanceNakedTime(risk: UnderlyingRisk, at: number): void {
+    const naked = at - risk.unhedgedSince!;
+    risk.nakedTimeMs = Math.max(risk.nakedTimeMs, naked);
     this.state.maxNakedTimeMs = Math.max(this.state.maxNakedTimeMs, naked);
-    if (naked > policy.maxNakedTimeMs) this.state.breaches.add(`NAKED_TIME_LIMIT:${naked}`);
+    if (naked > this.state.spec.basket.policy.maxNakedTimeMs) this.state.breaches.add(`NAKED_TIME_LIMIT:${naked}`);
+  }
+
+  private exposureByUnderlying(): NonNullable<RunReport["risk"]["exposureByUnderlying"]> {
+    return Object.fromEntries([...this.underlyingRisk].map(([underlying, risk]) => [underlying, {
+      maxGrossExposure: arbString(risk.maxGrossExposure), maxUnhedgedExposure: arbString(risk.maxUnhedgedExposure),
+      maxPotentialExposure: arbString(risk.maxPotentialExposure), nakedTimeMs: risk.nakedTimeMs,
+    }]));
   }
 
   private applyFunding(event: MarketEvent): void {
-    if (event.payload.kind !== "funding-settlement") return;
-    const key = `${event.instrumentKey}:${event.payload.settlementTime}`;
-    if (this.state.fundingApplied.has(key)) return;
-    this.state.fundingApplied.add(key);
-    const rate = arbDecimal(event.payload.rate, "funding rate");
-    for (const account of this.state.accounts) {
-      const position = account.positions.get(event.instrumentKey);
-      // Funding exists only for perpetual/future exposure; spot inventory pays none.
-      if (!position || position.quantity.isZero() || position.marketType === "spot" || position.marketType === "option") continue;
-      const mark = this.valuationMark(event.instrumentKey) ?? position.averageEntry;
-      // Recorded settlement only. A positive rate charges longs and credits shorts,
-      // so the cash change is the negative of signed notional times the rate.
-      const signed = position.quantity.times(position.multiplier).times(mark).times(rate).negated();
-      account.cash = account.cash.plus(signed);
-      account.funding = account.funding.plus(signed);
+    const { instrumentKey, observedAt, payload } = event;
+    if (payload.kind !== "funding-settlement") return;
+    const journal = this.funding.get(instrumentKey);
+    if (!journal) return;
+    const { settlementTime } = payload;
+    const key = `${instrumentKey}:${settlementTime}`;
+    if (journal.settled.has(settlementTime)) {
+      this.state.breaches.add(`DUPLICATE_FUNDING_SETTLEMENT:${key}`);
+      return;
     }
+    if (!Number.isSafeInteger(settlementTime) || settlementTime < 0 || settlementTime > observedAt) {
+      journal.problems.set(settlementTime, { state: "invalid", detail: `invalid funding settlement time for ${key}` });
+      this.state.breaches.add(`INVALID_FUNDING_SETTLEMENT_TIME:${key}`);
+      return;
+    }
+    if (settlementTime < this.state.spec.sample.startAt) return;
+    if (payload.currency !== this.instrument(instrumentKey).settlementCurrency) {
+      journal.problems.set(settlementTime, { state: "invalid", detail: `funding settlement currency mismatch for ${key}` });
+      this.state.breaches.add(`FUNDING_CURRENCY_MISMATCH:${key}`);
+      return;
+    }
+    const rate = arbDecimal(payload.rate, "funding rate");
+    if (!rate.isZero()) {
+      const mark = journal.priceAt(settlementTime);
+      for (const account of this.state.accounts) {
+        const baseQuantity = journal.positionBefore(account.id, settlementTime);
+        if (baseQuantity.isZero()) continue;
+        if (mark === undefined) {
+          journal.problems.set(settlementTime, { state: "missing", detail: `mark or index visible at funding settlement for ${key}` });
+          this.state.breaches.add(`MISSING_FUNDING_PRICE:${key}`);
+          return;
+        }
+        // A positive rate charges longs and credits shorts at the settled notional.
+        const signed = baseQuantity.times(mark).times(rate).negated();
+        account.cash = account.cash.plus(signed);
+        account.funding = account.funding.plus(signed);
+      }
+    }
+    journal.problems.delete(settlementTime);
+    journal.settled.add(settlementTime);
+    this.state.fundingApplied.add(key);
   }
 
   private applyRuleChange(event: MarketEvent): void {
@@ -714,8 +843,11 @@ export class ArbitrageEngine {
       if (!position) continue;
       // A split/rebase restates units; the economic position is unchanged.
       const quantity = position.quantity.div(ratio);
-      if (!quantity.eq(position.quantity)) this.exposure = undefined;
-      position.quantity = quantity;
+      if (!quantity.eq(position.quantity)) {
+        this.exposureDirty = true;
+        position.quantity = quantity;
+        this.funding.get(instrument.key)?.recordPosition(account.id, event.observedAt, quantity.times(position.multiplier));
+      }
       position.averageEntry = position.averageEntry.times(ratio);
     }
   }
@@ -735,7 +867,8 @@ export class ArbitrageEngine {
       account.cash = account.cash.plus(cash);
       account.realized = account.realized.plus(realized);
       account.positions.delete(event.instrumentKey);
-      this.exposure = undefined;
+      this.funding.get(event.instrumentKey)?.recordPosition(account.id, event.observedAt, ZERO);
+      this.exposureDirty = true;
     }
   }
 
@@ -762,8 +895,6 @@ export class ArbitrageEngine {
 
   /** Finish the run under the declared terminal policy, then report. */
   finish(at: number): RunReport {
-    // Final reporting also covers changes to the exposed working orders.
-    this.exposure = undefined;
     this.remediate(at);
     this.matureMarkouts(at);
     if (this.state.spec.terminalPolicy === "close-at-last-event") this.closeOpenPositions(at);
@@ -790,12 +921,16 @@ export class ArbitrageEngine {
         account.fees = account.fees.plus(costs.fee);
         // The modelled terminal close is an explicit taker fill at the last mark.
         this.state.breaches.add(`MODELLED_TERMINAL_CLOSE:${position.instrumentKey}`);
+        const sourceEventId = this.markEventIds.get(position.instrumentKey);
         this.state.fills.push({
           clientOrderId: `terminal:${position.instrumentKey}:${account.account}`, instrumentKey: position.instrumentKey,
           account: account.account, side, price: arbString(mark), quantity: arbString(quantity),
           fee: arbString(costs.fee), liquidity: "taker", at, reason: "remediation",
+          ...(sourceEventId === undefined ? {} : { sourceEventId }),
         });
         account.positions.delete(position.instrumentKey);
+        this.funding.get(position.instrumentKey)?.recordPosition(account.id, at, ZERO);
+        this.exposureDirty = true;
       }
     }
   }
@@ -887,13 +1022,16 @@ export class ArbitrageEngine {
             ? `Open position without an observed mark or index: ${unmarked.join(", ")}. Net PnL is not computed rather than assuming zero.`
             : "Multiple settlement currencies without an FX input: native-currency reports only, and no unified PnL.",
         };
+    const fundingEvidence = this.fundingEvidence(at);
     const falsification = spec.falsification.map((condition) => {
       const observed = condition.metric === "netPnl" ? pnl.netPnl
-        : condition.metric === "fundingPnl" ? arbString(funding)
+        : condition.metric === "fundingPnl" ? fundingEvidence.state === "observed" && currencyKnown ? arbString(funding) : null
         : condition.metric === "maxUnhedgedExposure" ? arbString(this.state.maxUnhedgedExposure)
         : condition.metric === "nakedTimeMs" ? String(this.state.maxNakedTimeMs)
         : pnl.netPnl === null ? null : arbString(arbDecimal(pnl.netPnl, "net pnl").div(arbDecimal(spec.capital[0]!.amount, "capital")));
       if (observed === null) {
+        const invalid = condition.metric === "fundingPnl" && fundingEvidence.state === "invalid";
+        if (invalid) return { code: condition.code, triggered: false, observed: null, state: "invalid" as const, detail: "A recorded funding settlement is invalid." };
         return { code: condition.code, triggered: false, observed: null, state: "missing" as const, detail: "The metric cannot be computed from the available evidence; it is not treated as zero." };
       }
       const left = arbDecimal(observed, "observed");
@@ -907,12 +1045,12 @@ export class ArbitrageEngine {
     const provenance = [...this.state.provenance].sort();
     const awaitingSettlement = missingSettlements.size > 0;
     const breaches = [...this.state.breaches];
-    const unavailable = this.unavailableInputs();
+    const unavailable = this.unavailableInputs(fundingEvidence.unavailable);
     for (const instrumentKey of missingSettlements) {
       breaches.push(`MISSING_OFFICIAL_SETTLEMENT:${instrumentKey}`);
       unavailable.push(`official settlement for ${instrumentKey}`);
     }
-    const evidenceState = this.evidenceState();
+    const evidenceState = this.evidenceState(fundingEvidence.state);
     const report: RunReport = {
       runId: spec.specId,
       specId: spec.specId,
@@ -924,9 +1062,12 @@ export class ArbitrageEngine {
       fundingEvents: this.state.fundingApplied.size,
       pnl,
       markout: [...this.state.markoutSamples],
-      risk: { maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure), nakedTimeMs: this.state.maxNakedTimeMs, breaches: breaches.sort() },
+      risk: {
+        maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure), nakedTimeMs: this.state.maxNakedTimeMs,
+        exposureByUnderlying: this.exposureByUnderlying(), breaches: breaches.sort(),
+      },
       costs: { fees: arbString(fees), slippage: arbString(slippage), funding: arbString(funding), borrow: arbString(borrowFees) },
-      evidence: { provenance, state: awaitingSettlement && evidenceState !== "invalid" ? "missing" : evidenceState, unavailable },
+      evidence: { provenance, state: awaitingSettlement && evidenceState !== "invalid" ? "missing" : evidenceState, funding: fundingEvidence.state, unavailable },
       falsification,
       createdAt: new Date(at).toISOString(),
     };
@@ -949,24 +1090,49 @@ export class ArbitrageEngine {
     };
   }
 
-  private evidenceState(): "observed" | "assumed" | "missing" | "invalid" {
-    const states = [this.state.spec.evidence.instruments, this.state.spec.evidence.funding, this.state.spec.evidence.fx, this.state.spec.evidence.depth];
+  private fundingEvidence(at: number): { state: EvidenceState | "not-applicable"; unavailable: string[] } {
+    const unavailable: string[] = [];
+    let invalid = false;
+    for (const [instrumentKey, journal] of this.funding) {
+      for (const problem of journal.problems.values()) {
+        unavailable.push(problem.detail);
+        if (problem.state === "invalid") invalid = true;
+      }
+      if (!journal.hasHeldPosition) continue;
+      const schedule = this.instrument(instrumentKey).funding?.settlements;
+      if (schedule == null) {
+        // Without a recorded schedule only instrument-level coverage can be checked.
+        if (journal.settled.size === 0) unavailable.push(`funding settlements for ${instrumentKey}`);
+        continue;
+      }
+      for (const time of schedule) {
+        if (time >= this.state.spec.sample.startAt && time <= at && !journal.settled.has(time)
+          && !journal.problems.has(time) && journal.hasPositionBefore(time)) {
+          unavailable.push(`funding settlement for ${instrumentKey}:${time}`);
+        }
+      }
+    }
+    const state = invalid ? "invalid" : unavailable.length ? "missing" : this.state.fundingApplied.size ? "observed" : "not-applicable";
+    return { state, unavailable: unavailable.length ? ["funding settlements", ...unavailable] : unavailable };
+  }
+
+  private evidenceState(funding: EvidenceState | "not-applicable"): EvidenceState {
+    const { instruments, fx, depth } = this.state.spec.evidence;
+    const states = [instruments, funding, fx, depth];
     if (states.includes("invalid")) return "invalid";
     if (states.includes("missing")) return "missing";
     if (states.includes("assumed")) return "assumed";
     return "observed";
   }
 
-  private unavailableInputs(): string[] {
+  private unavailableInputs(funding: string[]): string[] {
     const spec = this.state.spec;
-    const missing: string[] = [];
-    if (spec.evidence.funding === "missing") missing.push("funding settlements");
+    const missing = [...funding];
     if (spec.evidence.fx === "missing") missing.push("FX rates");
     if (spec.evidence.depth === "missing") missing.push("order-book depth");
     if (spec.evidence.instruments !== "observed") missing.push("confirmed instrument rules");
     if (this.manifest) {
       if (!this.manifest.coverage.hasDepth) missing.push("recorded depth");
-      if (this.manifest.coverage.fundingSettlements === 0) missing.push("funding event history");
     }
     return missing;
   }
@@ -999,6 +1165,7 @@ export class ArbitrageEngine {
         settlementApplied: [...this.state.settlementApplied].sort(),
         maxUnhedgedExposure: arbString(this.state.maxUnhedgedExposure),
         maxNakedTimeMs: this.state.maxNakedTimeMs,
+        exposureByUnderlying: this.exposureByUnderlying(),
         breaches: [...this.state.breaches].sort(),
       }),
       ledger: canonicalJson({

@@ -204,7 +204,7 @@ export function saveEventDataset(events: readonly MarketEvent[], options: { crea
 }
 
 type Immutable<T> = { readonly [K in keyof T]: Immutable<T[K]> };
-type LoadedEventDataset = Immutable<{ manifest: EventDatasetManifest; events: MarketEvent[] }>;
+export type LoadedEventDataset = Immutable<{ manifest: EventDatasetManifest; events: MarketEvent[] }>;
 
 const verifiedDatasets = new Map<string, Readonly<{
   manifestText: string;

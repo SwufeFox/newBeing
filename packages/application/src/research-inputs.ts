@@ -6,20 +6,28 @@ import { ENGINE_VERSION, getStrategy, type BacktestResult, type ResearchReproduc
 import { canonicalJson, getWorkspaceState, loadDatasetSnapshot, outcomeIdentity, type DatasetPayload } from "@newbeing/storage";
 export { outcomeIdentity } from "@newbeing/storage";
 
+interface ResearchErrorDetails {
+  code: string;
+  nextAction: string;
+  retryable?: boolean;
+}
+
 export class ResearchError extends Error {
   readonly code?: string;
   readonly nextAction?: string;
+  readonly retryable?: boolean;
 
   constructor(
     message: string,
     public readonly status: 404 | 409 | 422,
-    details?: { code: string; nextAction: string },
+    details?: ResearchErrorDetails,
   ) {
     super(message);
     this.name = "ResearchError";
     if (details) {
       this.code = details.code;
       this.nextAction = details.nextAction;
+      if (details.retryable !== undefined) this.retryable = details.retryable;
     }
   }
 }
@@ -28,8 +36,11 @@ export interface OriginalResearchInput {
   snapshot: DatasetPayload;
   reproduction: ResearchReproduction;
 }
-export function assertResearchAvailable(message = "Backtests are disabled while Replay is active, to avoid exposing future-derived results."): void {
-  if (getWorkspaceState().state.activeWorkspace === "replay") throw new ResearchError(message, 409);
+export function assertResearchAvailable(
+  message = "Backtests are disabled while Replay is active, to avoid exposing future-derived results.",
+  details?: ResearchErrorDetails,
+): void {
+  if (getWorkspaceState().state.activeWorkspace === "replay") throw new ResearchError(message, 409, details);
 }
 /** Hash all executable core modules, not just a version label or function body.
  * The server deployment must retain its compiled core artifact for reruns. */

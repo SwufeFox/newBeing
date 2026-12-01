@@ -7,7 +7,7 @@ import {
   closeDatabaseForTests, getDatabase, getExperimentSpec, getRunCheckpoint, getRunReport, instrumentContentHash,
   getInstrumentSpecVersion, listExperimentSpecs, listRuns, loadEventDataset, saveEventDataset, saveExperimentSpec, saveInstrumentSpec, saveRunCheckpoint,
 } from "@newbeing/storage";
-import { arbitrageImplementationHash, freezeExperiment, getArbitrageStress, recordedOpportunities, runArbitrageStress, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
+import { ArbitrageRunPausedError, arbitrageImplementationHash, freezeExperiment, getArbitrageRunFills, getArbitrageStress, recordedOpportunities, runArbitrageStress, runFrozenExperiment, type ExperimentDraft } from "../src/arbitrage.js";
 
 const T0 = 1_760_000_000_000;
 const MINUTE = 60_000;
@@ -44,9 +44,9 @@ function eventsFor(spotKey: string, perpKey: string): MarketEvent[] {
   return [
     base("s1", spotKey, T0, { kind: "book-snapshot", bids: [{ price: "100", quantity: "5" }], asks: [{ price: "100", quantity: "5" }] }),
     base("p1", perpKey, T0, { kind: "book-snapshot", bids: [{ price: "101", quantity: "500" }], asks: [{ price: "102", quantity: "500" }] }, 1),
-    base("r1", perpKey, T0 + MINUTE, { kind: "funding-settlement", rate: "0.0005", amount: "-0.05", currency: "USDT", settlementTime: T0 + MINUTE }, 2),
+    base("m2", perpKey, T0 + MINUTE - 1, { kind: "mark", price: "101" }, 2),
+    base("r1", perpKey, T0 + MINUTE, { kind: "funding-settlement", rate: "0.0005", amount: "-0.05", currency: "USDT", settlementTime: T0 + MINUTE }, 3),
     base("m1", spotKey, T0 + 2 * MINUTE, { kind: "mark", price: "101" }),
-    base("m2", perpKey, T0 + 2 * MINUTE, { kind: "mark", price: "101" }, 3),
   ];
 }
 
@@ -96,10 +96,26 @@ describe("frozen arbitrage experiment", () => {
     expect(second.outcomeId).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(second.pnl.netPnl).toBe(first.pnl.netPnl);
     expect(first.legs.map((leg) => [leg.clientOrderId, leg.filled])).toEqual([["spot-buy", "1"], ["perp-sell", "100"]]);
-    // buy 1 @100 and sell 1 BTC @100 (100 contracts x 0.01), taker fees on both sides.
+    // Buy 1 BTC at 100 and sell 1 BTC equivalent at 101 (100 contracts x 0.01 BTC).
     expect(Number(first.pnl.fees)).toBeGreaterThan(0);
     expect(first.pnl.reconciled).toBe(true);
     expect(first.fundingEvents).toBe(1);
+  });
+
+  it("deduplicates a bounded freeze and rejects invalid drafts before publication", () => {
+    const { spec, datasetId } = frozen();
+    const spot = getInstrumentSpecVersion(spec.basket.legs[0]!.instrumentKey, 1)!;
+    const perp = getInstrumentSpecVersion(spec.basket.legs[1]!.instrumentKey, 1)!;
+    const scoped = { ...draft(datasetId, spot, perp), sample: { startAt: T0, endAt: T0 + 20_000 } };
+    const first = freezeExperiment(scoped, { now: () => T0 + 1 });
+    expect(freezeExperiment(scoped, { now: () => T0 + 2 })).toEqual(first);
+    expect(listExperimentSpecs()).toHaveLength(2);
+    expect(first.sample).toEqual(scoped.sample);
+    expect(runFrozenExperiment(first.specId).fundingEvents).toBe(0);
+    expect(() => freezeExperiment({ ...scoped, sample: { startAt: T0 + 1, endAt: T0 + 20_000 } })).toThrow(/no events/i);
+    expect(() => freezeExperiment({ ...scoped, legs: [{ ...scoped.legs[0]!, quantity: "1.5" }, scoped.legs[1]!] })).toThrow(/quantity step/);
+    expect(() => freezeExperiment({ ...scoped, parentSpecId: `sha256:${"f".repeat(64)}` })).toThrow(/parent experiment/i);
+    expect(listExperimentSpecs()).toHaveLength(2);
   });
 
   it("keeps a financing charge inside the reconciliation instead of hiding it", () => {
@@ -128,7 +144,8 @@ describe("frozen arbitrage experiment", () => {
     const checkpoints: RunCheckpoint[] = [];
     expect(() => runFrozenExperiment(spec.specId, {
       checkpointEvery: 1, stopAfterEvents: 2, onCheckpoint: (checkpoint) => checkpoints.push(checkpoint),
-    })).toThrow(/Event budget/);
+    })).toThrow(ArbitrageRunPausedError);
+    expect(listRuns()[0]).toMatchObject({ runId: spec.specId, status: "paused", hasReport: false });
     expect(checkpoints.map((checkpoint) => checkpoint.eventCursor)).toEqual(["0", "1"]);
     expect(getRunCheckpoint(spec.specId)).toEqual(checkpoints[1]);
     expect(checkpoints.map((checkpoint) => checkpoint.format)).toEqual([2, 2]);
@@ -144,6 +161,12 @@ describe("frozen arbitrage experiment", () => {
     expect(resumed.outcomeId).toBe(independent.outcomeId);
     expect(resumed.fundingEvents).toBe(1);
     expect(resumed.pnl.netPnl).toBe(independent.pnl.netPnl);
+    expect(runFrozenExperiment(spec.specId, { resume: true })).toEqual(resumed);
+    const firstFill = getArbitrageRunFills(spec.specId, { limit: 1 });
+    expect(firstFill).toMatchObject({ items: [{ clientOrderId: "spot-buy", sourceEventId: "s1", price: "100", quantity: "1" }], nextCursor: 0 });
+    expect(getArbitrageRunFills(spec.specId, { cursor: firstFill.nextCursor! })).toMatchObject({
+      items: [{ clientOrderId: "perp-sell", sourceEventId: "p1", price: "101", quantity: "100" }], nextCursor: null,
+    });
   });
 
   it("rejects a resume whose checkpoint belongs to different inputs", () => {
@@ -298,6 +321,11 @@ describe("arbitrage stress comparison", () => {
       baseline: { outcomeId: baseline.outcomeId, evidence: { provenance: ["test-fixture"] } },
       scenarios: [delayed, fees],
     });
+    const latest = getArbitrageStress(child.specId, { limit: 1 });
+    expect(latest).toMatchObject({ scenarios: [delayed], selectedScenario: fees, nextCursor: delayed.outcome.specId });
+    expect(getArbitrageStress(spec.specId, { cursor: latest.nextCursor!, limit: 1 })).toMatchObject({
+      scenarios: [fees], selectedScenario: null, nextCursor: null,
+    });
     expect(getRunReport(baseline.runId)).toEqual(baseline);
   });
 
@@ -306,6 +334,10 @@ describe("arbitrage stress comparison", () => {
     runFrozenExperiment(spec.specId);
     const limited = runArbitrageStress(spec.specId, { label: "Double size at 20% depth", sizeMultiplier: "2", bookLiquidityFraction: "0.2" });
     expect(limited.outcome.legs.map(({ requested, filled }) => [requested, filled])).toEqual([["2", "1"], ["200", "100"]]);
+    expect(limited.outcome.executionSummary).toMatchObject({
+      fillState: "partial", legs: [{ filled: "1", requested: "2" }, { filled: "100", requested: "200" }],
+      residualExposure: { BTC: "0" },
+    });
     expect(limited.netPnlDelta).toBe("0");
     expect(() => runArbitrageStress(spec.specId, { label: "Fractional lot", sizeMultiplier: "1.5" })).toThrow(/quantity step/);
     expect(getArbitrageStress(spec.specId).scenarios).toEqual([limited]);
