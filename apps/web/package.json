@@ -15,7 +15,8 @@
     "@newbeing/market-data": "workspace:*",
     "@newbeing/storage": "workspace:*",
     "@radix-ui/react-tabs": "^1.1.13",
-    "@swufefox/ak-ui-react": "2.0.0",
+    "@swufefox/ak-ui-react": "2.1.0",
+    "better-sqlite3": "12.6.2",
     "ccxt": "4.5.89",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -32,6 +33,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "4.3.3",
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.19.1",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
